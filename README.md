@@ -1,15 +1,16 @@
 # LLMSwap
 
 [![PyPI version](https://img.shields.io/pypi/v/llmswap)](https://pypi.org/project/llmswap/)
+[![PyPI downloads](https://static.pepy.tech/badge/llmswap)](https://pepy.tech/projects/llmswap)
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/llmswap)](https://pypi.org/project/llmswap/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/sreenathmmenon/llmswap/blob/main/LICENSE)
 [![CI](https://github.com/sreenathmmenon/llmswap/actions/workflows/ci.yml/badge.svg)](https://github.com/sreenathmmenon/llmswap/actions/workflows/ci.yml)
 
 **One lightweight Python SDK and CLI to call, swap, compare, and secure 15+ LLM providers and MCP tools in-process, with zero proxy required.**
 
-Build, route, stream, compare, evaluate, and secure production LLM apps and AI agents across OpenAI, Anthropic, Gemini, xAI, Groq, Cohere, Perplexity, Ollama, IBM watsonx, Sarvam, DeepSeek, OpenRouter, Mistral, Together, Fireworks, and custom OpenAI-compatible servers (vLLM, LiteLLM Proxy) through one unified sync and async Python API and CLI.
+A lightweight, in-process alternative to heavy wrapper frameworks and external LLM proxy gateways. Build, route, stream, compare, evaluate, and secure production LLM apps and AI agents across **OpenAI (GPT-6 / GPT-5)**, **Anthropic (Claude 5)**, **Google Gemini (3.8 / 4)**, **xAI (Grok 4.7)**, **Groq**, **Cohere**, **Perplexity**, **Ollama (local LLMs)**, **IBM watsonx**, **Sarvam**, **DeepSeek**, **OpenRouter**, **Mistral**, **Together**, **Fireworks**, and custom OpenAI-compatible servers (**vLLM**, **LiteLLM Proxy**) through one unified sync and async Python SDK and CLI.
 
-Get automatic provider fallback, zero-release model aliases (`@flagship`, `@fast`, `@reasoning`), native Pydantic structured outputs, portable `reasoning_effort`, multi-model Best Answer synthesis, a local Arena UI, eval-verified shadow model swaps, OpenTelemetry GenAI spans, an outbound secret/PII DLP firewall, and OS-sandboxed fail-closed MCP tool authorization without deploying a proxy server.
+Get automatic provider fallback, zero-release model aliases (`@flagship`, `@fast`, `@reasoning`), native Pydantic structured outputs, tool calling, portable `reasoning_effort`, multi-model **Best Answer** (LLM-as-a-Judge consensus), a local **Arena UI** (`llmswap web`), eval-verified **shadow model swaps** (`llmswap shadow`), OpenTelemetry GenAI spans, an outbound secret/PII **DLP firewall**, and **OS-sandboxed fail-closed MCP tool authorization** without deploying a proxy server.
 
 100% open-source (MIT) and BYOK. Only 5 core dependencies. Zero background telemetry, zero third-party relay, zero vendor lock-in. SLSA Build Level 3 provenance and CycloneDX SBOM on every release.
 

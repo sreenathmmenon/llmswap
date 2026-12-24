@@ -2,6 +2,13 @@
 
 All notable changes to LLMSwap are documented in this file.
 
+## [6.0.3] - 2026-12-24
+
+### Examples, Persona Use Cases, and PyPI Discoverability
+* Added 7 live-verified simple-to-complex v6 runnable examples covering multi-provider swaps and portable reasoning, student/researcher/hackathon Pydantic study briefs, outbound DLP extraction, async streaming + OpenTelemetry + `0600` `AuditLogger`, multi-model Best Answer consensus, shadow eval migration gates, and OS-sandboxed MCP agent pipelines (`examples/v6_*.py`).
+* Added a "Real-World Use Cases & Runnable Examples" showcase and PyPI downloads badge to `README.md` and refreshed `examples/README.md`.
+* Expanded `pyproject.toml` PyPI keywords (78 test-backed, honest keywords across providers, 2026 models, multi-LLM routing, Best Answer, Arena, MCP security, DLP, Pydantic, and evals) to improve organic search discoverability on PyPI and search engines.
+
 ## [6.0.2] - 2026-12-24
 
 ### Bug Fixes (Live End-User Verification)
