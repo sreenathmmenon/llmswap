@@ -90,7 +90,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "black>=24.0.0",
     "isort>=5.13.0",
-    "mypy>=1.11.0",
+    "mypy>=2.5.0",
     "bandit>=1.7.10",
     "pip-audit>=2.7.0",
 ]
