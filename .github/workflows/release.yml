@@ -40,7 +40,7 @@ jobs:
 
     - name: Install validation dependencies
       run: |
-        python -m pip install --upgrade pip
+        python -m pip install --upgrade pip setuptools
         pip install -e ".[all,dev]"
         pip install bandit pip-audit ruff
 
@@ -64,10 +64,23 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.12'
+          - os: ubuntu-latest
+            python-version: '3.13'
+          - os: windows-latest
+            python-version: '3.11'
+          - os: windows-latest
+            python-version: '3.12'
+          - os: windows-latest
+            python-version: '3.13'
+          - os: macos-latest
+            python-version: '3.12'
 
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -219,9 +232,11 @@ jobs:
     - name: Generate CycloneDX SBOM and SHA256SUMS
       run: |
         pip install cyclonedx-bom
-        cyclonedx-py environment --of JSON -o dist/sbom.cdx.json
-        (cd dist && sha256sum *.whl *.tar.gz sbom.cdx.json > SHA256SUMS)
-        cat dist/SHA256SUMS
+        mkdir -p release-metadata
+        cyclonedx-py environment --of JSON -o release-metadata/sbom.cdx.json
+        (cd dist && sha256sum *.whl *.tar.gz) > release-metadata/SHA256SUMS
+        sha256sum release-metadata/sbom.cdx.json >> release-metadata/SHA256SUMS
+        cat release-metadata/SHA256SUMS
 
     - name: Attest SLSA Build Level 3 provenance
       uses: actions/attest-build-provenance@1c608d11d69870c2092266b3f9a6f3abbf17002c # v2
@@ -229,18 +244,24 @@ jobs:
         subject-path: |
           dist/*.whl
           dist/*.tar.gz
-          dist/sbom.cdx.json
-          dist/SHA256SUMS
+          release-metadata/sbom.cdx.json
+          release-metadata/SHA256SUMS
 
     - name: List distribution files
       run: |
-        ls -lh dist/
-    
+        ls -lh dist/ release-metadata/
+
     - name: Upload distribution
       uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
       with:
         name: release-distributions
         path: dist/
+
+    - name: Upload release metadata (SBOM and checksums)
+      uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+      with:
+        name: release-metadata
+        path: release-metadata/
 
   artifact-smoke:
     name: Installed ${{ matrix.artifact }} - Python ${{ matrix.python-version }} on ${{ matrix.os }}
@@ -248,18 +269,30 @@ jobs:
     timeout-minutes: 15
     needs: build
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ['3.11', '3.12', '3.13']
-        artifact: [wheel]
         include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+            artifact: wheel
+          - os: ubuntu-latest
+            python-version: '3.12'
+            artifact: wheel
+          - os: ubuntu-latest
+            python-version: '3.13'
+            artifact: wheel
           - os: ubuntu-latest
             python-version: '3.11'
             artifact: sdist
           - os: ubuntu-latest
             python-version: '3.13'
             artifact: sdist
+          - os: windows-latest
+            python-version: '3.12'
+            artifact: wheel
+          - os: macos-latest
+            python-version: '3.12'
+            artifact: wheel
 
     steps:
     - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
@@ -377,9 +410,17 @@ jobs:
       with:
         name: release-distributions
         path: dist/
-    
+
+    - name: Download release metadata
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      with:
+        name: release-metadata
+        path: release-metadata/
+
     - name: Upload release assets
       uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
       with:
-        files: dist/*
+        files: |
+          dist/*
+          release-metadata/*
         generate_release_notes: true

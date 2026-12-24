@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -43,7 +44,9 @@ def test_doctor_uses_the_invoked_cli_path_for_environment_comparison():
     ):
         report = diagnose(provider="openai")
 
-    assert report["installation"]["cli_path"] == "/active/bin/llmswap"
+    assert report["installation"]["cli_path"] == str(
+        Path("/active/bin/llmswap").absolute()
+    )
     assert report["installation"]["cli_matches_python"] is True
 
 
