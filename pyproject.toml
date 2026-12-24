@@ -92,7 +92,7 @@ dev = [
     "isort>=5.13.0",
     "mypy>=1.11.0",
     "bandit>=1.7.10",
-    "pip-audit>=2.7.0",
+    "pip-audit>=2.10.1",
 ]
 
 [project.scripts]
