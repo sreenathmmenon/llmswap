@@ -2,6 +2,14 @@
 
 All notable changes to LLMSwap are documented in this file.
 
+## [6.0.1] - 2026-12-24
+
+### Documentation, Packaging Metadata, and Security Spec Clarity
+* Updated public positioning across `README.md`, `pyproject.toml`, `llmswap/__init__.py`, and CLI `--help` (`llmswap/app.py`) to reflect the complete multi-provider SDK, CLI, comparison/eval suite, and in-process zero-trust security runtime (15+ built-in providers and presets).
+* Added PyPI, Python 3.11+, MIT, and CI badges, a 5-row competitor comparison table, a complete 15+ Supported Providers and OpenAI-compatible presets table, an updated Quick Start progression, and the `llmswap web` CLI table entry.
+* Refreshed `pyproject.toml` keywords (20 aligned, test-backed keywords) and converted README document links to full GitHub URLs for clean PyPI rendering.
+* Moved low-level SSRF/IMDS CIDR ranges, DNS pinning, `O_NOFOLLOW`/`0600` file-handling guarantees, Draft 2020-12 JSON Schema bounds, and updated v6 Local Arena `#bootstrap=` session-storage authentication specifications into `SECURITY.md`.
+
 ## [6.0.0] - 2026-12-24
 
 ### Product Identity and Architecture

@@ -25,7 +25,7 @@ Advanced usage:
 from ._version import __version__ as __version__
 
 __author__ = "Sreenath Menon"
-__description__ = "Zero-trust, in-process LLM and MCP policy runtime for Python."
+__description__ = "Lightweight Python SDK and CLI to call, swap, compare, and secure 15+ LLM providers and MCP tools in-process (no proxy)."
 
 from .async_client import AsyncLLMClient
 from .best_answer import (

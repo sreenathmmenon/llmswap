@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-llmswap CLI - Zero-trust LLM and MCP policy runtime CLI
+llmswap CLI - Lightweight CLI to call, swap, compare, and secure 15+ LLM providers and MCP tools in-process
 
 Usage:
     llmswap run "Summarize this decision" --profile balanced
@@ -1092,7 +1092,7 @@ def main():
     load_customer_env()
     parser = argparse.ArgumentParser(
         prog="llmswap",
-        description="Zero-trust, in-process LLM and MCP policy runtime CLI",
+        description="Lightweight CLI to call, swap, compare, and secure 15+ LLM providers and MCP tools in-process.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:

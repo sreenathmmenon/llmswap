@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "llmswap"
 dynamic = ["version"]
-description = "Zero-trust, in-process LLM and MCP policy runtime for Python (no proxy required)."
+description = "Lightweight Python SDK and CLI to call, swap, compare, and secure 15+ LLM providers and MCP tools in-process (no proxy)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
@@ -13,24 +13,26 @@ authors = [
     {name = "Sreenath M Menon", email = "sreenathmmmenon@gmail.com"},
 ]
 keywords = [
+    "python",
     "llm",
-    "ai-security",
-    "dlp",
-    "zero-trust",
+    "llm-sdk",
+    "llm-cli",
+    "multi-llm",
+    "ai-agents",
     "mcp",
     "model-context-protocol",
-    "execution-guard",
-    "structured-outputs",
+    "ai-security",
     "pydantic",
-    "policy-routing",
-    "opentelemetry",
-    "python-sdk",
+    "structured-outputs",
+    "llm-evals",
     "openai",
     "anthropic",
     "gemini",
     "ollama",
-    "xai",
-    "groq",
+    "deepseek",
+    "openrouter",
+    "byok",
+    "opentelemetry",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
