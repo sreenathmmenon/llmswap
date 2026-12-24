@@ -194,7 +194,7 @@ llmswap automatically caches responses to save API costs:
 
 - **First call**: Uses API (costs money)
 - **Repeated calls**: Served from cache (free!)
-- **Savings**: Typically 50-90% cost reduction
+- **Savings**: Measure cache hits and provider usage for your own workload and configured model prices
 
 ```bash
 # These calls are cached automatically

@@ -51,16 +51,5 @@
         "output": 0.0
       }
     }
-  ],
-  "custom": [
-    {
-      "id": "my-custom-model",
-      "name": "My Custom Model",
-      "description": "Custom • Your Own Model",
-      "pricing": {
-        "input": 0.5,
-        "output": 1.5
-      }
-    }
   ]
 }

@@ -5,12 +5,27 @@ Adds real health check functionality to verify API keys and provider availabilit
 """
 
 import os
+import queue
+import threading
 import time
-import concurrent.futures
-from typing import Dict, List, Optional, Any
+from concurrent import futures
+from typing import Any, Dict, Optional
+
 from .client import LLMClient
-from .exceptions import ProviderError, ConfigurationError
-from .provider_registry import PROVIDER_SPECS, get_provider_names
+from .exceptions import (
+    AuthenticationError,
+    ConfigurationError,
+    ProviderError,
+)
+from .exceptions import TimeoutError as ProviderTimeoutError
+from .provider_registry import (
+    get_provider_credential_env_keys,
+    get_provider_names,
+    resolve_provider_api_key,
+)
+from .security import safe_error_string
+
+_VERIFICATION_CAPACITY = threading.BoundedSemaphore(value=4)
 
 
 def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
@@ -33,6 +48,9 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
             'error': dict or None
         }
     """
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than zero")
+
     result = {
         "name": provider_name,
         "status": "unknown",
@@ -44,21 +62,18 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
     }
 
     # Check API key configuration first
-    api_key_map = {
-        name: spec.env_key for name, spec in PROVIDER_SPECS.items() if spec.env_key
-    }
-
     # Special case for Ollama (local, no API key)
     if provider_name == "ollama":
         return verify_ollama(timeout)
 
     # Check if API key is configured
-    env_key = api_key_map.get(provider_name)
-    if not env_key or not os.getenv(env_key):
+    env_keys = get_provider_credential_env_keys(provider_name)
+    if not env_keys or not resolve_provider_api_key(provider_name):
+        env_label = " or ".join(env_keys) or "provider credential"
         result["status"] = "not_configured"
         result["error"] = {
             "type": "ConfigurationError",
-            "message": f"{env_key} not set",
+            "message": f"{env_label} not set",
         }
         return result
 
@@ -74,22 +89,67 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
             }
             return result
 
-    # Verify with real API call
+    # Verify with a real API call. The worker is a daemon so a provider SDK that
+    # ignores cancellation cannot keep the CLI process alive past the deadline.
+    # Cleanup still runs in the worker as soon as that SDK call returns. Capacity
+    # remains leased until then, bounding uncancellable SDK calls process-wide.
     try:
-        # A provider health check must exercise only the requested provider;
-        # fallback would create a dangerous false-positive verification.
-        client = LLMClient(
-            provider=provider_name,
-            fallback=False,
-            cache_enabled=False,
-            workspace_enabled=False,
-        )
-
-        # Minimal test query (costs ~$0.00001)
-        test_query = "Say 'OK'"
-
+        deadline = time.monotonic() + float(timeout)
+        if not _VERIFICATION_CAPACITY.acquire(timeout=float(timeout)):
+            raise ProviderTimeoutError(
+                provider_name,
+                "Provider verification capacity is busy with unfinished requests",
+            )
         start_time = time.time()
-        response = client.query(test_query)
+        outcome: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+        def run_check() -> None:
+            client = None
+            outcome_type = "error"
+            value: Any = ProviderError(provider_name, "Verification did not run")
+            try:
+                # A health check must exercise only the requested provider;
+                # fallback would create a dangerous false-positive.
+                client = LLMClient(
+                    provider=provider_name,
+                    fallback=False,
+                    cache_enabled=False,
+                    workspace_enabled=False,
+                )
+                value = client.query("Say 'OK'")
+                outcome_type = "response"
+            except Exception as error:
+                value = error
+            finally:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                _VERIFICATION_CAPACITY.release()
+                outcome.put((outcome_type, value))
+
+        worker = threading.Thread(
+            target=run_check,
+            name=f"llmswap-verify-{provider_name}",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception:
+            _VERIFICATION_CAPACITY.release()
+            raise
+        try:
+            remaining = max(0.0, deadline - time.monotonic())
+            outcome_type, value = outcome.get(timeout=remaining)
+        except queue.Empty as error:
+            raise ProviderTimeoutError(
+                provider_name,
+                f"Provider verification exceeded the {timeout}s deadline",
+            ) from error
+        if outcome_type == "error":
+            raise value
+        response = value
         latency = int((time.time() - start_time) * 1000)  # Convert to ms
 
         if not isinstance(response.content, str) or not response.content.strip():
@@ -120,11 +180,16 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
         error_str = str(e).lower()
 
         # Detect specific error types
-        if "401" in error_str or "unauthorized" in error_str or "invalid" in error_str:
+        if (
+            isinstance(e, AuthenticationError)
+            or "401" in error_str
+            or "unauthorized" in error_str
+            or "invalid" in error_str
+        ):
             result["status"] = "invalid_key"
             result["error"] = {
                 "type": "AuthenticationError",
-                "code": 401,
+                "code": e.status_code or 401,
                 "message": "Invalid API key",
             }
         elif "429" in error_str or "rate limit" in error_str:
@@ -139,53 +204,52 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
             result["error"] = {"type": "TimeoutError", "message": "Request timeout"}
         else:
             result["status"] = "error"
-            result["error"] = {"type": "ProviderError", "message": str(e)}
+            result["error"] = {
+                "type": "ProviderError",
+                "message": safe_error_string(e),
+            }
     except Exception as e:
         result["status"] = "error"
-        result["error"] = {"type": "UnknownError", "message": str(e)}
+        result["error"] = {
+            "type": "UnknownError",
+            "message": safe_error_string(e),
+        }
 
     return result
 
 
 def verify_ollama(timeout: int = 5) -> Dict[str, Any]:
-    """Verify Ollama local server."""
+    """Verify Ollama local server using hardened DNS-pinned transport."""
+    from .provider_registry import probe_ollama
+
     result = {
         "name": "ollama",
         "status": "unknown",
-        "api_key_configured": True,  # Local, no key needed
+        "api_key_configured": True,
         "api_key_valid": True,
         "latency_ms": None,
         "model": "local",
         "error": None,
     }
 
-    try:
-        import requests
+    start_time = time.time()
+    ok, status_code = probe_ollama(timeout=float(timeout))
+    latency = int((time.time() - start_time) * 1000)
 
-        start_time = time.time()
-        response = requests.get("http://localhost:11434/api/tags", timeout=timeout)
-        latency = int((time.time() - start_time) * 1000)
-
-        if response.status_code == 200:
-            result["status"] = "verified"
-            result["latency_ms"] = latency
-        else:
-            result["status"] = "not_running"
-            result["error"] = {
-                "type": "ServiceError",
-                "message": f"Server returned {response.status_code}",
-            }
-    except requests.exceptions.Timeout:
-        result["status"] = "not_running"
-        result["error"] = {
-            "type": "TimeoutError",
-            "message": "Local server not responding",
-        }
-    except Exception as e:
+    if ok:
+        result["status"] = "verified"
+        result["latency_ms"] = latency
+    elif status_code is not None:
         result["status"] = "not_running"
         result["error"] = {
             "type": "ServiceError",
-            "message": f"Server not running: {str(e)}",
+            "message": f"Server returned {status_code}",
+        }
+    else:
+        result["status"] = "not_running"
+        result["error"] = {
+            "type": "ServiceError",
+            "message": "Local Ollama server is not reachable",
         }
 
     return result
@@ -222,14 +286,14 @@ def verify_all_providers(
     # Verify providers
     if concurrent and len(providers_to_check) > 1:
         # Parallel verification for speed
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        with futures.ThreadPoolExecutor(max_workers=5) as executor:
             future_to_provider = {
                 executor.submit(verify_provider, provider, timeout): provider
                 for provider in providers_to_check
             }
 
             results = []
-            for future in concurrent.futures.as_completed(future_to_provider):
+            for future in futures.as_completed(future_to_provider):
                 results.append(future.result())
     else:
         # Sequential verification

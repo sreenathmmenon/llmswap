@@ -10,19 +10,73 @@ WITH tools: LLM searches YOUR products and helps customers shop
 """
 
 from llmswap import LLMClient, Tool
-from typing import List, Dict
-
 
 # Mock product database
 PRODUCTS = [
-    {"id": "P001", "name": "Wireless Headphones", "price": 79.99, "category": "audio", "stock": 25, "rating": 4.5},
-    {"id": "P002", "name": "Bluetooth Speaker", "price": 49.99, "category": "audio", "stock": 15, "rating": 4.3},
-    {"id": "P003", "name": "USB-C Cable", "price": 12.99, "category": "accessories", "stock": 100, "rating": 4.7},
-    {"id": "P004", "name": "Phone Case", "price": 19.99, "category": "accessories", "stock": 50, "rating": 4.4},
-    {"id": "P005", "name": "Laptop Stand", "price": 34.99, "category": "accessories", "stock": 30, "rating": 4.6},
-    {"id": "P006", "name": "Webcam HD", "price": 89.99, "category": "electronics", "stock": 8, "rating": 4.2},
-    {"id": "P007", "name": "Mechanical Keyboard", "price": 129.99, "category": "electronics", "stock": 12, "rating": 4.8},
-    {"id": "P008", "name": "Gaming Mouse", "price": 59.99, "category": "electronics", "stock": 20, "rating": 4.5},
+    {
+        "id": "P001",
+        "name": "Wireless Headphones",
+        "price": 79.99,
+        "category": "audio",
+        "stock": 25,
+        "rating": 4.5,
+    },
+    {
+        "id": "P002",
+        "name": "Bluetooth Speaker",
+        "price": 49.99,
+        "category": "audio",
+        "stock": 15,
+        "rating": 4.3,
+    },
+    {
+        "id": "P003",
+        "name": "USB-C Cable",
+        "price": 12.99,
+        "category": "accessories",
+        "stock": 100,
+        "rating": 4.7,
+    },
+    {
+        "id": "P004",
+        "name": "Phone Case",
+        "price": 19.99,
+        "category": "accessories",
+        "stock": 50,
+        "rating": 4.4,
+    },
+    {
+        "id": "P005",
+        "name": "Laptop Stand",
+        "price": 34.99,
+        "category": "accessories",
+        "stock": 30,
+        "rating": 4.6,
+    },
+    {
+        "id": "P006",
+        "name": "Webcam HD",
+        "price": 89.99,
+        "category": "electronics",
+        "stock": 8,
+        "rating": 4.2,
+    },
+    {
+        "id": "P007",
+        "name": "Mechanical Keyboard",
+        "price": 129.99,
+        "category": "electronics",
+        "stock": 12,
+        "rating": 4.8,
+    },
+    {
+        "id": "P008",
+        "name": "Gaming Mouse",
+        "price": 59.99,
+        "category": "electronics",
+        "stock": 20,
+        "rating": 4.5,
+    },
 ]
 
 
@@ -35,18 +89,18 @@ def create_shopping_tools():
             parameters={
                 "query": {
                     "type": "string",
-                    "description": "Search keywords (e.g., 'wireless', 'headphones', 'keyboard')"
+                    "description": "Search keywords (e.g., 'wireless', 'headphones', 'keyboard')",
                 },
                 "max_price": {
                     "type": "number",
-                    "description": "Maximum price filter (optional)"
+                    "description": "Maximum price filter (optional)",
                 },
                 "category": {
                     "type": "string",
-                    "description": "Category filter: 'audio', 'accessories', or 'electronics' (optional)"
-                }
+                    "description": "Category filter: 'audio', 'accessories', or 'electronics' (optional)",
+                },
             },
-            required=["query"]
+            required=["query"],
         ),
         Tool(
             name="check_stock",
@@ -54,22 +108,17 @@ def create_shopping_tools():
             parameters={
                 "product_id": {
                     "type": "string",
-                    "description": "Product ID (e.g., 'P001')"
+                    "description": "Product ID (e.g., 'P001')",
                 }
             },
-            required=["product_id"]
+            required=["product_id"],
         ),
         Tool(
             name="get_product_details",
             description="Get detailed information about a specific product",
-            parameters={
-                "product_id": {
-                    "type": "string",
-                    "description": "Product ID"
-                }
-            },
-            required=["product_id"]
-        )
+            parameters={"product_id": {"type": "string", "description": "Product ID"}},
+            required=["product_id"],
+        ),
     ]
 
 
@@ -158,25 +207,25 @@ def execute_tool(tool_call) -> str:
 
 def demonstrate_without_tools():
     """Show what happens WITHOUT tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITHOUT Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
 
     # Ask about YOUR products
     response = client.chat("Do you have wireless headphones under $80?")
 
-    print(f"\nCustomer: Do you have wireless headphones under $80?")
+    print("\nCustomer: Do you have wireless headphones under $80?")
     print(f"\nAssistant: {response.content}")
-    print(f"\n❌ Problem: LLM doesn't know what products YOU sell!")
+    print("\n❌ Problem: LLM doesn't know what products YOU sell!")
 
 
 def demonstrate_with_tools():
     """Show what happens WITH tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITH Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
     tools = create_shopping_tools()
@@ -188,7 +237,7 @@ def demonstrate_with_tools():
     response = client.chat(user_query, tools=tools)
 
     # Check if LLM wants to use tools
-    tool_calls = response.metadata.get('tool_calls', [])
+    tool_calls = response.metadata.get("tool_calls", [])
 
     if not tool_calls:
         print(f"\nAssistant: {response.content}")
@@ -201,31 +250,45 @@ def demonstrate_with_tools():
 
     # Execute YOUR function to search YOUR catalog
     search_results = execute_tool(tool_call)
-    print(f"\n[Your Catalog returned:]")
+    print("\n[Your Catalog returned:]")
     print(search_results)
 
     # Send result back to LLM
     messages = [
         {"role": "user", "content": user_query},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": tool_call.id,
-             "name": tool_call.name, "input": tool_call.arguments}
-        ]},
-        {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tool_call.id, "content": search_results}
-        ]}
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tool_call.id,
+                    "name": tool_call.name,
+                    "input": tool_call.arguments,
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_call.id,
+                    "content": search_results,
+                }
+            ],
+        },
     ]
 
     final_response = client.chat(messages, tools=tools)
     print(f"\nAssistant: {final_response.content}")
-    print(f"\n✅ Success: LLM searched YOUR products and helped the customer!")
+    print("\n✅ Success: LLM searched YOUR products and helped the customer!")
 
 
 def main():
     """Run the e-commerce assistant example."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("E-commerce Shopping Assistant Example")
-    print("="*60)
+    print("=" * 60)
     print("\nThis shows why tool calling is essential:")
     print("- LLM doesn't know what products YOU sell")
     print("- LLM needs YOUR functions to search YOUR catalog")
@@ -235,9 +298,9 @@ def main():
     demonstrate_without_tools()
     demonstrate_with_tools()
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("Key Takeaway")
-    print("="*60)
+    print("=" * 60)
     print("\n💡 Tool calling enables real shopping assistants:")
     print("   - Search YOUR product catalog")
     print("   - Check YOUR inventory in real-time")

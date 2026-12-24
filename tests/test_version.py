@@ -12,8 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_package_and_project_versions_match():
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    match = re.search(r'^version = "([^"]+)"$', project, re.MULTILINE)
+    version_source = (ROOT / "llmswap" / "_version.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__ = "([^"]+)"$', version_source, re.MULTILINE)
 
+    assert 'dynamic = ["version"]' in project
+    assert 'path = "llmswap/_version.py"' in project
     assert match is not None
     assert match.group(1) == llmswap.__version__
 

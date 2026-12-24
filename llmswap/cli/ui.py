@@ -5,7 +5,9 @@ Simple, clean, professional - no boxes, just labels and content
 """
 
 import sys
-from typing import Optional
+from typing import List, Optional
+
+from ..private_storage import sanitize_terminal_text
 
 
 class Colors:
@@ -63,7 +65,10 @@ class CleanUI:
         print()
 
     def connection_status(
-        self, server_type: str, tools_count: int, tools_names: list = None
+        self,
+        server_type: str,
+        tools_count: int,
+        tools_names: Optional[List[str]] = None,
     ):
         """Show connection status"""
         print(
@@ -109,19 +114,21 @@ class CleanUI:
 
     def tool_execution(self, tool_name: str, duration: Optional[float] = None):
         """Show tool execution status"""
+        safe_name = sanitize_terminal_text(str(tool_name))
         if duration is not None:
             print(
-                f"  {self.c('→', Colors.BRIGHT_BLACK)} {self.c(tool_name, Colors.YELLOW)} {self.c('✓', Colors.GREEN)} {self.c(f'({duration:.2f}s)', Colors.DIM)}"
+                f"  {self.c('→', Colors.BRIGHT_BLACK)} {self.c(safe_name, Colors.YELLOW)} {self.c('✓', Colors.GREEN)} {self.c(f'({duration:.2f}s)', Colors.DIM)}"
             )
         else:
             print(
-                f"  {self.c('→', Colors.BRIGHT_BLACK)} {self.c(tool_name, Colors.YELLOW)} {self.c('...', Colors.DIM)}",
+                f"  {self.c('→', Colors.BRIGHT_BLACK)} {self.c(safe_name, Colors.YELLOW)} {self.c('...', Colors.DIM)}",
                 flush=True,
             )
         print()
 
     def assistant_response(self, content: str):
         """Show assistant response with border like Factory Droids"""
+        content = sanitize_terminal_text(str(content))
         # Only ONE blank line above
         print()
 
@@ -182,21 +189,24 @@ class CleanUI:
 
     def error(self, message: str):
         """Show error message"""
+        safe_msg = sanitize_terminal_text(str(message))
         print(
-            f"{self.c('✗', Colors.RED)} {self.c('Error:', Colors.BOLD + Colors.RED)} {message}"
+            f"{self.c('✗', Colors.RED)} {self.c('Error:', Colors.BOLD + Colors.RED)} {safe_msg}"
         )
         print()
 
     def warning(self, message: str):
         """Show warning message"""
+        safe_msg = sanitize_terminal_text(str(message))
         print(
-            f"{self.c('⚠', Colors.YELLOW)} {self.c('Warning:', Colors.BOLD + Colors.YELLOW)} {message}"
+            f"{self.c('⚠', Colors.YELLOW)} {self.c('Warning:', Colors.BOLD + Colors.YELLOW)} {safe_msg}"
         )
         print()
 
     def info(self, message: str):
         """Show info message"""
-        print(f"{self.c('ℹ', Colors.BLUE)} {message}")
+        safe_msg = sanitize_terminal_text(str(message))
+        print(f"{self.c('ℹ', Colors.BLUE)} {safe_msg}")
         print()
 
     def goodbye(self):
@@ -230,8 +240,10 @@ class CleanUI:
             print(f"  {self.c('No tools available', Colors.DIM)}")
         else:
             for i, tool in enumerate(tools, 1):
-                name = tool.get("name", "unknown")
-                desc = tool.get("description", "No description")
+                name = sanitize_terminal_text(str(tool.get("name", "unknown")))
+                desc = sanitize_terminal_text(
+                    str(tool.get("description", "No description"))
+                )
 
                 print(
                     f"  {self.c(f'{i}.', Colors.DIM)} {self.c(name, Colors.BOLD + Colors.YELLOW)}"
@@ -268,6 +280,6 @@ class SimpleUI(CleanUI):
 
     def assistant_response(self, content: str):
         """Simple response without borders for fallback"""
-        for line in content.split("\n"):
+        for line in sanitize_terminal_text(str(content)).split("\n"):
             print(f"  {line}")
         print()

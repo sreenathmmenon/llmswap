@@ -106,6 +106,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.test-venv/
 env/
 venv/
 ENV/
@@ -176,6 +177,8 @@ docs/*
 !docs/releases/*.md
 !docs/marketing/
 !docs/marketing/*.md
+!docs/v6/
+!docs/v6/*.md
 documentation/
 notes/
 # Build artifacts

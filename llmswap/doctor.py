@@ -7,35 +7,33 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
-
 from . import __version__
 from .config import get_config
-from .provider_registry import PROVIDER_SPECS, get_provider_names
+from .environment import load_customer_env
+from .provider_registry import (
+    PROVIDER_SPECS,
+    get_provider_credential_env_keys,
+    get_provider_names,
+    resolve_provider_api_key,
+)
 
 PROVIDER_MODULES = {
     "anthropic": "anthropic",
-    "openai": "openai",
+    "openai": "httpx",
     "gemini": "google.genai",
     "cohere": "cohere",
-    "perplexity": "openai",
+    "perplexity": "httpx",
     "watsonx": "ibm_watsonx_ai",
-    "groq": "groq",
-    "ollama": "requests",
-    "xai": "openai",
-    "sarvam": "requests",
+    "groq": "httpx",
+    "ollama": "httpx",
+    "xai": "httpx",
+    "sarvam": "httpx",
 }
 
 
 def _load_env_files() -> List[str]:
-    """Load conventional env files without overriding exported variables."""
-    loaded = []
-    candidates = [Path.cwd() / ".env", Path.home() / ".env"]
-    for env_file in dict.fromkeys(candidates):
-        if env_file.is_file():
-            load_dotenv(env_file, override=False)
-            loaded.append(str(env_file))
-    return loaded
+    """Load only explicitly supported project and home environment values."""
+    return load_customer_env()
 
 
 def _module_available(module_name: str) -> bool:
@@ -56,6 +54,7 @@ def diagnose(
     config_issues = config.validate()
     configured_models = config.get("provider.models", {}) or {}
     invoked_path = Path(sys.argv[0])
+    cli_path: Optional[str]
     if invoked_path.name == "llmswap":
         cli_path = str(invoked_path.absolute())
     else:
@@ -74,13 +73,17 @@ def diagnose(
 
     for name in selected_names:
         spec = PROVIDER_SPECS[name]
-        required_env = [spec.env_key] if spec.env_key else []
+        credential_env = list(get_provider_credential_env_keys(name))
+        required_env = []
+        if credential_env and not resolve_provider_api_key(name):
+            required_env.append(" or ".join(credential_env))
         if name == "watsonx":
-            required_env.append("WATSONX_PROJECT_ID")
-        missing_env = [key for key in required_env if not os.getenv(key)]
+            if not os.getenv("WATSONX_PROJECT_ID"):
+                required_env.append("WATSONX_PROJECT_ID")
+        missing_env = required_env
         package_name = PROVIDER_MODULES[name]
         package_installed = _module_available(package_name)
-        configured = not missing_env if required_env else None
+        configured = not missing_env if credential_env else None
         if name == "ollama":
             status = "live_check_required" if package_installed else "sdk_missing"
         elif missing_env:
@@ -90,10 +93,25 @@ def diagnose(
         else:
             status = "ready"
 
+        from .catalog import (
+            check_model_lifecycle,
+            resolve_env_model,
+            resolve_model_alias,
+        )
+
+        effective_model = resolve_env_model(name) or configured_models.get(
+            name, spec.default_model
+        )
+        effective_model = resolve_model_alias(name, effective_model)
+        lifecycle = check_model_lifecycle(name, effective_model)
+
         provider_result = {
             "name": name,
-            "model": configured_models.get(name, spec.default_model),
-            "credential_env": required_env,
+            "model": effective_model,
+            "model_status": lifecycle.status,
+            "model_sunset_date": lifecycle.sunset_date,
+            "model_replacement": lifecycle.replacement,
+            "credential_env": credential_env,
             "missing_env": missing_env,
             "credentials_configured": configured,
             "sdk_module": package_name,
@@ -101,6 +119,19 @@ def diagnose(
             "status": status,
         }
         providers.append(provider_result)
+
+        if lifecycle.is_deprecated_or_retired and (provider or configured):
+            replacement_hint = (
+                f" Switch to '{lifecycle.replacement}'."
+                if lifecycle.replacement
+                else ""
+            )
+            sunset_hint = (
+                f" (sunset: {lifecycle.sunset_date})" if lifecycle.sunset_date else ""
+            )
+            recommendations.append(
+                f"Model {name}:{effective_model} is {lifecycle.status}{sunset_hint}.{replacement_hint}"
+            )
 
         if missing_env and provider:
             recommendations.append(f"Set {', '.join(missing_env)} to use {name}.")
@@ -122,12 +153,19 @@ def diagnose(
         for name in live_names:
             result = verify_provider(name, timeout=timeout)
             live_results.append(result)
+            if result["status"] == "invalid_key":
+                env_names = get_provider_credential_env_keys(name)
+                env_name = " or ".join(env_names) or "provider credential"
+                recommendations.append(
+                    f"Replace or rotate {env_name}; the provider rejected the "
+                    "configured credential during a no-fallback live check."
+                )
             for item in providers:
                 if item["name"] == name:
                     item["status"] = result["status"]
                     break
 
-    python_supported = sys.version_info >= (3, 9)
+    python_supported = sys.version_info >= (3, 11)
     npx_path = shutil.which("npx")
     configured_cloud_count = sum(
         item["credentials_configured"] is True for item in providers

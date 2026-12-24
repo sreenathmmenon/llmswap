@@ -94,6 +94,56 @@ def test_doctor_live_verification_is_scoped_to_selected_provider():
     assert "secret-value" not in json.dumps(report)
 
 
+def test_doctor_recommends_rotation_for_rejected_live_credential():
+    live_result = {
+        "name": "gemini",
+        "status": "invalid_key",
+        "api_key_configured": True,
+        "api_key_valid": False,
+        "latency_ms": None,
+        "model": None,
+        "error": {
+            "type": "AuthenticationError",
+            "code": 400,
+            "message": "Invalid API key",
+        },
+    }
+    with (
+        patch.dict(os.environ, {"GEMINI_API_KEY": "secret-value"}, clear=True),
+        patch("llmswap.doctor._load_env_files", return_value=[]),
+        patch("llmswap.doctor.get_config", return_value=make_config()),
+        patch("llmswap.doctor._module_available", return_value=True),
+        patch("llmswap.doctor.shutil.which", return_value="/usr/local/bin/llmswap"),
+        patch("llmswap.verification.verify_provider", return_value=live_result),
+    ):
+        report = diagnose(live=True, provider="gemini")
+
+    assert report["healthy"] is False
+    assert any(
+        "Replace or rotate GOOGLE_API_KEY or GEMINI_API_KEY" in item
+        for item in report["recommendations"]
+    )
+    assert "secret-value" not in json.dumps(report)
+
+
+def test_doctor_recognizes_google_api_key_as_gemini_credential():
+    with (
+        patch.dict(os.environ, {"GOOGLE_API_KEY": "secret-value"}, clear=True),
+        patch("llmswap.doctor._load_env_files", return_value=[]),
+        patch("llmswap.doctor.get_config", return_value=make_config()),
+        patch("llmswap.doctor._module_available", return_value=True),
+        patch("llmswap.doctor.shutil.which", return_value="/usr/local/bin/llmswap"),
+    ):
+        report = diagnose(provider="gemini")
+
+    provider = report["providers"][0]
+    assert provider["credential_env"] == ["GOOGLE_API_KEY", "GEMINI_API_KEY"]
+    assert provider["missing_env"] == []
+    assert provider["credentials_configured"] is True
+    assert provider["status"] == "ready"
+    assert "secret-value" not in json.dumps(report)
+
+
 def test_doctor_json_command_returns_failure_for_unhealthy_report(capsys):
     args = SimpleNamespace(live=False, provider="openai", timeout=10, format="json")
     report = {

@@ -1,0 +1,16 @@
+config_version: 0
+provider:
+  default: openai
+  fallback_order:
+    - openai
+    - anthropic
+  models:
+    openai: customer-v55-openai
+    anthropic: customer-v55-anthropic
+output:
+  permissions: "640"
+performance:
+  cache:
+    enabled: true
+security:
+  api_key_validation: true

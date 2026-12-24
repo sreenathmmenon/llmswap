@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -27,6 +28,7 @@ class FakeClient:
         self.responses = list(responses)
         self.prompts = []
         self.lock = threading.Lock()
+        self.closed = 0
 
     def get_current_provider(self):
         return self.provider
@@ -46,6 +48,9 @@ class FakeClient:
             model=self.model,
             usage={"prompt_tokens": 2, "completion_tokens": 3},
         )
+
+    def close(self):
+        self.closed += 1
 
 
 def synthesis(answer="Use the combined answer"):
@@ -111,6 +116,7 @@ def test_cross_provider_synthesis_with_consent_keeps_candidates_anonymous():
     assert '"label": "A"' in judge_prompt
     assert '"label": "B"' in judge_prompt
     assert "anthropic" not in judge_prompt.lower()
+    assert other.closed == 1
 
 
 def test_partial_failure_requires_two_successful_candidates():
@@ -184,6 +190,86 @@ def test_existing_candidates_can_be_synthesized_without_querying_them_again():
     assert result.total_usage["total_tokens"] == 27
 
 
+def test_external_judge_client_is_closed_after_synthesis():
+    primary = FakeClient("openai", "gpt-5.6", [])
+    judge = FakeClient("anthropic", "claude-sonnet-5", [synthesis()])
+    candidates = [
+        CandidateAnswer("A", "openai", "gpt-5.6", "One", 0.1, {}),
+        CandidateAnswer("B", "openai", "gpt-5.6", "Two", 0.1, {}),
+    ]
+
+    result = synthesize_best_answer(
+        primary,
+        "Question",
+        candidates,
+        judge="anthropic:claude-sonnet-5",
+        allow_cross_provider_sharing=True,
+        client_factory=Mock(return_value=judge),
+    )
+
+    assert result.best_answer == "Use the combined answer"
+    assert judge.closed == 1
+
+
+def test_candidate_generation_honours_total_deadline_without_waiting_for_worker():
+    release = threading.Event()
+
+    class BlockingClient(FakeClient):
+        def query(self, prompt, **kwargs):
+            release.wait(2)
+            return LLMResponse(content="late", provider=self.provider, model=self.model)
+
+    client = BlockingClient("openai", "gpt-5.6", [])
+    started = time.monotonic()
+    try:
+        with pytest.raises(BestAnswerError, match="total deadline"):
+            generate_best_answer(
+                client,
+                "Question",
+                candidate_count=2,
+                total_timeout_seconds=0.02,
+            )
+        assert time.monotonic() - started < 0.25
+    finally:
+        release.set()
+
+
+def test_judge_timeout_closes_owned_client_after_worker_finishes():
+    release = threading.Event()
+
+    class BlockingJudge(FakeClient):
+        def query(self, prompt, **kwargs):
+            release.wait(2)
+            return LLMResponse(
+                content=synthesis(), provider=self.provider, model=self.model
+            )
+
+    primary = FakeClient("openai", "gpt-5.6", [])
+    judge = BlockingJudge("anthropic", "claude-sonnet-5", [])
+    candidates = [
+        CandidateAnswer("A", "openai", "gpt-5.6", "One", 0.1, {}),
+        CandidateAnswer("B", "openai", "gpt-5.6", "Two", 0.1, {}),
+    ]
+    try:
+        with pytest.raises(BestAnswerError, match="total deadline"):
+            synthesize_best_answer(
+                primary,
+                "Question",
+                candidates,
+                judge="anthropic:claude-sonnet-5",
+                allow_cross_provider_sharing=True,
+                client_factory=Mock(return_value=judge),
+                total_timeout_seconds=0.02,
+            )
+        assert judge.closed == 0
+    finally:
+        release.set()
+    deadline = time.monotonic() + 0.5
+    while judge.closed == 0 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert judge.closed == 1
+
+
 def test_empty_judge_response_fails_cleanly():
     client = FakeClient("openai", "gpt-5.6", ["One", "Two", None])
 
@@ -215,6 +301,7 @@ def test_llm_client_best_answer_delegates_to_engine():
         judge=None,
         candidate_count=2,
         allow_cross_provider_sharing=False,
+        total_timeout_seconds=120.0,
     )
 
 

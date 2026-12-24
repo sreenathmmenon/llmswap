@@ -1,124 +1,156 @@
 #!/usr/bin/env python3
 """
-llmswap CLI - Command-line interface for llmswap
+llmswap CLI - Zero-trust LLM and MCP policy runtime CLI
 
 Usage:
+    llmswap run "Summarize this decision" --profile balanced
+    llmswap run "Keep this local" --profile private
     llmswap ask "What is Python?"
     llmswap chat
-    llmswap generate "sort files by size in reverse order"
-    llmswap generate "Python function to read JSON file" --language python
-    llmswap logs --analyze /var/log/app.log --since "2h ago"
-    llmswap review myfile.py --focus security
-    llmswap debug --error "IndexError: list index out of range"
-    llmswap compare --input-tokens 500 --output-tokens 300
-    llmswap usage --days 7
-    llmswap costs
+    llmswap best "Explain this decision"
+    llmswap mcp --command python server.py
+    llmswap providers
+    llmswap doctor
+    llmswap config show
 """
 
-import sys
 import argparse
-import subprocess
 import json
-import yaml
+import sys
 from pathlib import Path
+
+import yaml
+
 from .client import LLMClient
+from .config import get_config
 from .exceptions import LLMSwapError
-from .config import LLMSwapConfig, get_config
-from .provider_registry import PROVIDER_SPECS, get_provider_names
+from .provider_registry import PROVIDER_SPECS as PROVIDER_SPECS
+from .provider_registry import (
+    get_provider_credential_env_keys,
+    get_provider_names,
+    resolve_provider_api_key,
+)
+
+
+def cmd_run(args):
+    """Run one request through v6 routing, data policy, and validation."""
+    from .best_answer import load_customer_env
+    from .routing import ModelRouter, RoutingPolicy
+    from .runtime import LLMSwap
+
+    load_customer_env()
+    try:
+        allowed = tuple(args.allow_provider or ())
+        if args.provider:
+            allowed = (args.provider,)
+        if args.model and not args.provider:
+            raise ValueError("--model requires the global --provider option")
+        provider_models = {args.provider: args.model} if args.model else None
+        routing = RoutingPolicy(
+            profile=args.profile,
+            require_tools=args.require_tools,
+            require_reasoning=args.require_reasoning,
+            require_structured=bool(args.schema),
+            local_only=args.local_only,
+            allowed_providers=allowed,
+            excluded_providers=tuple(args.exclude_provider or ()),
+        )
+
+        if args.dry_run:
+            route = ModelRouter(provider_models=provider_models).select(routing)
+            output = route.to_dict()
+            if args.format == "json":
+                print(json.dumps(output, indent=2))
+            else:
+                print(f"{route.provider}:{route.model}")
+                for reason in route.reasons:
+                    print(f"- {reason}")
+            return 0
+
+        schema = None
+        if args.schema:
+            schema_path = Path(args.schema).expanduser()
+            if not schema_path.is_file():
+                raise ValueError(f"Schema file not found: {schema_path}")
+            if schema_path.stat().st_size > 1024 * 1024:
+                raise ValueError("Schema file exceeds the 1 MiB safety limit")
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            if not isinstance(schema, dict):
+                raise ValueError("Schema file must contain a JSON object")
+
+        runtime = LLMSwap(
+            profile=args.profile,
+            data_policy=args.data_policy,
+            provider_models=provider_models,
+            max_provider_attempts=args.max_provider_attempts,
+        )
+        result = runtime.run(
+            args.prompt,
+            schema=schema,
+            routing=routing,
+            max_schema_retries=args.schema_retries,
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            max_tokens=getattr(args, "max_tokens", None),
+            temperature=getattr(args, "temperature", None),
+        )
+
+        if args.format == "json":
+            print(json.dumps(result.to_dict(), indent=2))
+        elif result.data is not None:
+            print(json.dumps(result.data, indent=2))
+        else:
+            print(result.content)
+
+        if args.explain_route and args.format != "json":
+            print(f"\nRoute: {result.provider}:{result.model}")
+            print(f"Data policy: {result.policy['action']}")
+            for reason in result.route.reasons:
+                print(f"- {reason}")
+            if result.fallback_history:
+                print(f"Fallbacks before success: {len(result.fallback_history)}")
+        return 0
+    except (LLMSwapError, ValueError, OSError, json.JSONDecodeError) as error:
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {"error": type(error).__name__, "message": str(error)}, indent=2
+                )
+            )
+        else:
+            print(f"Error: {error}")
+        return 1
 
 
 def cmd_ask(args):
-    """Handle 'llmswap ask' command"""
+    """Handle one direct question."""
     if not args.question:
         print("Error: Question is required")
         return 1
 
+    client = None
     try:
         client = LLMClient(
-            provider=args.provider or "auto", cache_enabled=not args.no_cache
+            provider=args.provider or "auto",
+            cache_enabled=not args.no_cache,
+            data_policy=getattr(args, "data_policy", None),
         )
+        from .capabilities import filter_supported_option_kwargs
 
-        # Check if age/audience targeting is requested
-        has_age_targeting = args.age or args.audience or args.level or args.explain_to
-
-        # Check if teaching mode is enabled
-        teaching_mode = args.teach or args.explain
-
-        if has_age_targeting or teaching_mode:
-            try:
-                # Import age adapter
-                from .eklavya.age_adapter import AgeAdapter
-
-                # Build appropriate prompt
-                if has_age_targeting:
-                    # Age-appropriate explanation
-                    context_info = AgeAdapter.get_context_info(
-                        age=args.age,
-                        audience=args.audience,
-                        level=args.level,
-                        explain_to=args.explain_to,
-                    )
-                    print(f"🎯 Targeting: {context_info}")
-
-                    enhanced_question = AgeAdapter.build_targeted_prompt(
-                        args.question,
-                        age=args.age,
-                        audience=args.audience,
-                        level=args.level,
-                        explain_to=args.explain_to,
-                    )
-
-                elif teaching_mode:
-                    # Teaching mode with persona
-                    from .eklavya.practical_personas import get_practical_persona_prompt
-
-                    persona = args.mentor or "teacher"
-                    alias = args.alias or persona.title()
-
-                    print(f"📚 Teaching Mode | {alias} ({persona})")
-
-                    persona_prompt = get_practical_persona_prompt(persona, alias)
-                    enhanced_question = f"""
-{persona_prompt}
-
-Student's Question: {args.question}
-
-Provide a detailed, educational response that helps the student understand both the answer and the underlying concepts. Include examples and practical applications where helpful.
-"""
-
-                response = client.query(enhanced_question)
-
-            except ImportError:
-                print(
-                    "⚠️ Enhanced explanation mode not available - using standard mode"
-                )
-                response = client.query(args.question)
-        else:
-            # Auto-detect if question seems like it wants explanation
-            learning_keywords = [
-                "how does",
-                "why",
-                "explain",
-                "understand",
-                "difference between",
-                "what is the",
-            ]
-            if any(keyword in args.question.lower() for keyword in learning_keywords):
-                print(
-                    "💡 Detected learning question. Try --teach or --age for tailored explanation"
-                )
-
-            response = client.query(args.question)
-
+        ask_opts = filter_supported_option_kwargs(
+            client.query,
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            max_tokens=getattr(args, "max_tokens", None),
+            temperature=getattr(args, "temperature", None),
+        )
+        response = client.query(args.question, **ask_opts)
         print(response.content)
-
-        # Suggest teaching mode for quick answers that could benefit from explanation
-        if not teaching_mode and len(response.content) < 200:
-            print("\n💡 Want more detail? Try adding --teach")
-
+        return 0
     except LLMSwapError as e:
         print(f"Error: {e}")
         return 1
+    finally:
+        if client is not None:
+            client.close()
 
 
 def cmd_best(args):
@@ -126,13 +158,14 @@ def cmd_best(args):
     from .best_answer import load_customer_env
 
     load_customer_env()
+    client = None
     try:
         client = LLMClient(
             provider=args.provider or "auto",
             model=args.best_model,
             fallback=False,
             cache_enabled=False,
-            workspace_enabled=False,
+            data_policy=getattr(args, "data_policy", None),
         )
         if args.format != "json" and not args.quiet:
             source = (
@@ -148,6 +181,7 @@ def cmd_best(args):
             judge=args.judge,
             candidate_count=args.candidates,
             allow_cross_provider_sharing=args.allow_cross_provider_sharing,
+            total_timeout_seconds=getattr(args, "timeout", 120.0),
         )
 
         if args.format == "json":
@@ -202,103 +236,31 @@ def cmd_best(args):
     except LLMSwapError as error:
         print(f"Best Answer error: {error}")
         return 1
-
-
-def _build_context_instruction(chat_context):
-    """Build system instruction for age/audience context without breaking conversation flow"""
-    if chat_context.age:
-        return f"Respond as if explaining to a {chat_context.age}-year-old. Use appropriate vocabulary and examples for that age group."
-    elif chat_context.audience or chat_context.explain_to:
-        target = chat_context.audience or chat_context.explain_to
-        return f"Respond as if explaining to {target}. Consider their background and interests."
-    elif chat_context.level:
-        level_instructions = {
-            "beginner": "Assume no prior knowledge. Start with basics and define technical terms.",
-            "intermediate": "Assume some background knowledge. Focus on practical applications.",
-            "advanced": "Assume strong foundation. Focus on depth, nuances, and complex aspects.",
-        }
-        return level_instructions.get(
-            chat_context.level, level_instructions["intermediate"]
-        )
-    return ""
+    finally:
+        if client is not None:
+            client.close()
 
 
 def cmd_chat(args):
     """Handle 'llmswap chat' command - Enhanced conversational interface"""
+    client = None
     try:
         client = LLMClient(
             provider=args.provider or "auto",
             cache_enabled=not args.no_cache,
-            analytics_enabled=True,
+            data_policy=getattr(args, "data_policy", None),
         )
 
         # Start provider-native chat session
         client.start_chat_session()
 
-        # Set up age/audience context if provided
-        chat_context = None
-        if args.age or args.audience or args.level:
-            try:
-                from .eklavya.age_adapter import ChatContextManager
-
-                chat_context = ChatContextManager()
-
-                if args.age:
-                    chat_context.set_age(args.age)
-                elif args.audience:
-                    chat_context.set_audience(args.audience)
-                elif args.level:
-                    chat_context.set_level(args.level)
-
-                # Store context manager in client for access during chat
-                client._chat_context = chat_context
-            except ImportError:
-                pass
-
         # Display welcome message
         current_provider = client.get_current_provider()
-        print(f"🤖 llmswap Interactive Chat v{__import__('llmswap').__version__}")
-        print(f"📡 Provider: {current_provider}")
-        print(f"💬 Conversational mode: ON (context maintained)")
-
-        if chat_context and chat_context.has_context():
-            print(f"🎯 Context: {chat_context.get_context_display()}")
+        print(f"llmswap Interactive Chat v{__import__('llmswap').__version__}")
+        print(f"Provider: {current_provider}")
+        print("Conversational mode: ON (context maintained)")
 
         print("\nCommands: /help, /provider, /switch, /clear, /stats, /quit")
-        if chat_context:
-            print(
-                "          /age <number>, /audience <type>, /level <level>, /reset-context"
-            )
-
-        try:
-            from llmswap.workspace.detector import WorkspaceDetector
-            from llmswap.workspace.manager import WorkspaceManager
-            from llmswap.workspace.registry import WorkspaceRegistry
-            from pathlib import Path
-
-            workspace_dir = WorkspaceDetector.detect()
-
-            if workspace_dir:
-                workspace_id = workspace_dir.name
-                registry = WorkspaceRegistry()
-                all_workspaces = registry.list_workspaces()
-
-                for ws in all_workspaces:
-                    if ws["workspace_id"] == workspace_id:
-                        project_path = Path(ws["project_path"])
-                        manager = WorkspaceManager(project_path)
-                        data = manager.load_workspace()
-
-                        print(f"\n📁 Workspace: {data['project_name']}")
-                        print(
-                            f"📊 Learnings: {data['statistics']['learnings_count']} tracked"
-                        )
-                        break
-            else:
-                print("\n💡 Tip: Run 'llmswap workspace init' to enable project memory")
-        except Exception:
-            pass
-
         print("─" * 50)
 
         message_count = 0
@@ -333,15 +295,6 @@ def cmd_chat(args):
                         print("  /clear    - Clear conversation history")
                         print("  /stats    - Show session statistics")
                         print("  /quit     - Exit chat")
-                        print("\n🎯 Age/Audience Commands:")
-                        print("  /age <number>      - Set age context (e.g., /age 12)")
-                        print(
-                            "  /audience <type>   - Set audience (e.g., /audience student)"
-                        )
-                        print(
-                            "  /level <level>     - Set level (beginner/intermediate/advanced)"
-                        )
-                        print("  /reset-context     - Clear age/audience context")
                         print("\n💡 Tips:")
                         print("  • Conversation context is maintained automatically")
                         print(
@@ -350,7 +303,6 @@ def cmd_chat(args):
                         print(
                             "  • Provider switching starts fresh conversations (privacy protection)"
                         )
-                        print("  • Use age/audience commands for tailored explanations")
                         continue
 
                     elif command == "provider":
@@ -442,7 +394,7 @@ def cmd_chat(args):
 
                     elif command == "stats":
                         session_info = client.get_chat_session_info()
-                        print(f"\n📊 Current Session Statistics:")
+                        print("\n📊 Current Session Statistics:")
                         print(f"  Provider: {session_info['provider']}")
                         print(f"  Model: {client.get_current_model()}")
                         print(f"  Messages: {message_count} exchanges")
@@ -457,79 +409,6 @@ def cmd_chat(args):
                             mins = duration // 60
                             secs = duration % 60
                             print(f"  Duration: {mins}m {secs}s")
-
-                        # Show pricing for current provider
-                        # TODO: Re-enable pricing info when analytics module is ready
-                        # if client._analytics_enabled and client._cost_estimator:
-                        #     from llmswap.analytics.price_manager import PROVIDER_PRICING
-                        #     provider_key = session_info['provider'].lower()
-                        #     model = client.get_current_model()
-                        #     if provider_key in PROVIDER_PRICING and model in PROVIDER_PRICING[provider_key]:
-                        #         pricing = PROVIDER_PRICING[provider_key][model]
-                        #         print(f"\n💰 Current Pricing:")
-                        #         print(f"  Input: ${pricing.get('input', 0):.6f}/1K tokens")
-                        #         print(f"  Output: ${pricing.get('output', 0):.6f}/1K tokens")
-                        continue
-
-                    # Age/Audience context commands
-                    elif command.startswith("age "):
-                        try:
-                            age = int(command.split()[1])
-                            if not hasattr(client, "_chat_context"):
-                                from .eklavya.age_adapter import ChatContextManager
-
-                                client._chat_context = ChatContextManager()
-
-                            client._chat_context.set_age(age)
-                            print(f"🎯 Age context set to: {age} years old")
-                        except (ValueError, IndexError):
-                            print("❌ Usage: /age <number> (e.g., /age 12)")
-                        continue
-
-                    elif command.startswith("audience "):
-                        try:
-                            audience = " ".join(command.split()[1:])
-                            if not hasattr(client, "_chat_context"):
-                                from .eklavya.age_adapter import ChatContextManager
-
-                                client._chat_context = ChatContextManager()
-
-                            client._chat_context.set_audience(audience)
-                            print(f"🎯 Audience context set to: {audience}")
-                        except IndexError:
-                            print(
-                                "❌ Usage: /audience <type> (e.g., /audience student)"
-                            )
-                        continue
-
-                    elif command.startswith("level "):
-                        try:
-                            level = command.split()[1]
-                            if level not in ["beginner", "intermediate", "advanced"]:
-                                print(
-                                    "❌ Level must be: beginner, intermediate, or advanced"
-                                )
-                                continue
-
-                            if not hasattr(client, "_chat_context"):
-                                from .eklavya.age_adapter import ChatContextManager
-
-                                client._chat_context = ChatContextManager()
-
-                            client._chat_context.set_level(level)
-                            print(f"🎯 Knowledge level set to: {level}")
-                        except IndexError:
-                            print(
-                                "❌ Usage: /level <level> (beginner/intermediate/advanced)"
-                            )
-                        continue
-
-                    elif command == "reset-context":
-                        if hasattr(client, "_chat_context"):
-                            client._chat_context.clear_all()
-                            print("🧹 Age/audience context cleared")
-                        else:
-                            print("ℹ️ No context was set")
                         continue
 
                     else:
@@ -537,19 +416,7 @@ def cmd_chat(args):
                         print("Type /help for available commands")
                         continue
 
-                # Handle age/audience context ONLY when explicitly enabled
-                if (
-                    hasattr(client, "_chat_context")
-                    and client._chat_context.has_context()
-                ):
-                    # Apply age/audience enhancement to this specific message
-                    enhanced_input = client._chat_context.enhance_question(user_input)
-                    conversation_history.append(
-                        {"role": "user", "content": enhanced_input}
-                    )
-                else:
-                    # Default: Pure conversation like Claude CLI
-                    conversation_history.append({"role": "user", "content": user_input})
+                conversation_history.append({"role": "user", "content": user_input})
 
                 # Send conversation history to maintain context
                 # Always bypass cache for conversations (each conversation is unique)
@@ -579,664 +446,19 @@ def cmd_chat(args):
         if not args.quiet:
             print(f"❌ Error: {e}")
         return 1
-
-
-def apply_log_filters(content, args):
-    """Apply various filters to log content"""
-    lines = content.split("\n")
-    filtered_lines = []
-
-    for line in lines:
-        # Skip empty lines and file separators
-        if not line.strip() or line.startswith("=== "):
-            filtered_lines.append(line)
-            continue
-
-        # Apply ID-based filters
-        if args.request_id and args.request_id.lower() not in line.lower():
-            continue
-        if args.user_id and args.user_id.lower() not in line.lower():
-            continue
-        if args.session_id and args.session_id.lower() not in line.lower():
-            continue
-        if args.trace_id and args.trace_id.lower() not in line.lower():
-            continue
-        if args.transaction_id and args.transaction_id.lower() not in line.lower():
-            continue
-
-        # Apply IP filter
-        if args.ip and args.ip not in line:
-            continue
-
-        # Apply component filter
-        if args.component and args.component.lower() not in line.lower():
-            continue
-
-        # Apply log level filter
-        if args.level:
-            level_patterns = {
-                "error": ["error", "err", "fatal", "critical"],
-                "warn": ["warn", "warning"],
-                "info": ["info", "information"],
-                "debug": ["debug", "trace"],
-            }
-            level_found = False
-            if args.level.lower() in level_patterns:
-                for pattern in level_patterns[args.level.lower()]:
-                    if pattern.upper() in line.upper():
-                        level_found = True
-                        break
-            if not level_found:
-                continue
-
-        # Apply term filters
-        if args.terms:
-            terms = [t.strip().lower() for t in args.terms.split(",")]
-            if not any(term in line.lower() for term in terms):
-                continue
-
-        # Apply exclude terms
-        if args.exclude_terms:
-            exclude_terms = [t.strip().lower() for t in args.exclude_terms.split(",")]
-            if any(term in line.lower() for term in exclude_terms):
-                continue
-
-        filtered_lines.append(line)
-
-    return "\n".join(filtered_lines)
-
-
-def create_analysis_prompt(content, args, log_files):
-    """Create analysis prompt based on filters and format"""
-
-    # Build filter description
-    filters_applied = []
-    if args.request_id:
-        filters_applied.append(f"Request ID: {args.request_id}")
-    if args.user_id:
-        filters_applied.append(f"User ID: {args.user_id}")
-    if args.session_id:
-        filters_applied.append(f"Session ID: {args.session_id}")
-    if args.trace_id:
-        filters_applied.append(f"Trace ID: {args.trace_id}")
-    if args.transaction_id:
-        filters_applied.append(f"Transaction ID: {args.transaction_id}")
-    if args.terms:
-        filters_applied.append(f"Terms: {args.terms}")
-    if args.level:
-        filters_applied.append(f"Level: {args.level}")
-    if args.ip:
-        filters_applied.append(f"IP: {args.ip}")
-    if args.component:
-        filters_applied.append(f"Component: {args.component}")
-
-    filter_context = ""
-    if filters_applied:
-        filter_context = f"\nFilters applied: {', '.join(filters_applied)}"
-
-    # Determine analysis focus based on format
-    if args.format == "timeline":
-        analysis_focus = """
-Focus on chronological sequence of events:
-1. **Timeline**: Chronological order of events
-2. **Event Sequence**: How events relate to each other over time
-3. **Patterns**: Recurring time-based patterns
-4. **Root Cause**: Trace issues back to initial causes
-5. **Impact Timeline**: How issues evolved and spread
-"""
-    elif args.format == "detailed":
-        analysis_focus = """
-Provide comprehensive detailed analysis:
-1. **Complete Error Analysis**: Every error with context and impact
-2. **Performance Metrics**: Detailed performance analysis
-3. **Security Deep Dive**: Thorough security assessment
-4. **System Behavior**: Detailed system interaction patterns
-5. **Remediation Steps**: Step-by-step fix recommendations
-6. **Prevention Strategies**: How to prevent similar issues
-"""
-    else:  # summary format
-        analysis_focus = """
-Provide concise executive summary:
-1. **Key Issues**: Most critical problems requiring attention
-2. **Impact Assessment**: Business/operational impact
-3. **Priority Actions**: Top 3-5 actions needed immediately
-4. **Quick Wins**: Easy fixes that can be implemented quickly
-5. **Monitoring**: What to watch for next
-"""
-
-    # Add correlation context if enabled
-    correlation_context = ""
-    if args.correlate and len(log_files) > 1:
-        correlation_context = """
-CORRELATION ANALYSIS REQUESTED:
-- Identify related events across different log files
-- Track request flows between services
-- Find patterns that span multiple systems
-- Highlight timing relationships between different components
-"""
-
-    prompt = f"""
-Analyze these log files with advanced filtering for debugging and troubleshooting.
-
-Log files analyzed: {', '.join(log_files)}{filter_context}
-{correlation_context}
-
-Log content:
-```
-{content}
-```
-
-{analysis_focus}
-
-Additional considerations:
-- Focus on actionable insights for developers and operators
-- Highlight patterns that indicate systemic issues
-- Provide specific recommendations with context
-- Group related issues together for clarity
-- Include confidence levels for conclusions when uncertain
-
-Output format: {args.format.capitalize()} analysis
-"""
-
-    return prompt
-
-
-def print_analysis_header(args, log_files):
-    """Print analysis header with context"""
-    print(f"Advanced Log Analysis - {args.format.capitalize()} Format")
-    print("=" * 70)
-    print(f"Files: {', '.join(log_files)}")
-
-    filters = []
-    if args.request_id:
-        filters.append(f"Request ID: {args.request_id}")
-    if args.user_id:
-        filters.append(f"User ID: {args.user_id}")
-    if args.terms:
-        filters.append(f"Terms: {args.terms}")
-    if args.level:
-        filters.append(f"Level: {args.level}")
-    if args.ip:
-        filters.append(f"IP: {args.ip}")
-
-    if filters:
-        print(f"Filters: {' | '.join(filters)}")
-
-    if args.correlate:
-        print("Mode: Cross-log correlation enabled")
-
-    print("=" * 70)
-
-
-def print_analysis_footer(args):
-    """Print analysis footer"""
-    print("\n" + "=" * 70)
-    print("Analysis complete.")
-
-    if args.format == "summary":
-        print("Use --format detailed for comprehensive analysis")
-    if not args.correlate and "," in args.analyze:
-        print("Use --correlate for cross-log correlation analysis")
-
-
-def cmd_logs(args):
-    """Handle 'llmswap logs' command with advanced filtering"""
-    if not args.analyze:
-        print("Error: Log file path is required. Use --analyze /path/to/logfile")
-        print("\nExamples:")
-        print("  llmswap logs --analyze app.log --terms 'error,timeout'")
-        print("  llmswap logs --analyze app.log --user-id user123 --since '2h ago'")
-        print(
-            "  llmswap logs --analyze 'app.log,api.log' --request-id req-456 --correlate"
-        )
-        return 1
-
-    # Parse multiple log files
-    log_files = [f.strip() for f in args.analyze.split(",")]
-    all_content = ""
-
-    # Read and combine log files
-    for log_file in log_files:
-        try:
-            with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read(
-                    args.max_lines * 200
-                )  # Estimate ~200 chars per log line
-                all_content += f"\n=== {log_file} ===\n{content}\n"
-        except FileNotFoundError:
-            print(f"Warning: Log file '{log_file}' not found - skipping")
-            continue
-        except PermissionError:
-            print(f"Warning: Permission denied reading '{log_file}' - skipping")
-            continue
-        except Exception as e:
-            print(f"Warning: Error reading '{log_file}': {e} - skipping")
-            continue
-
-    if not all_content:
-        print("Error: No readable log files found")
-        return 1
-
-    # Apply filtering
-    filtered_content = apply_log_filters(all_content, args)
-
-    if not filtered_content.strip():
-        print("No log entries match the specified filters")
-        return 0
-
-    # Prepare analysis prompt based on filters and format
-    prompt = create_analysis_prompt(filtered_content, args, log_files)
-
-    try:
-        client = LLMClient(
-            provider=args.provider or "auto", cache_enabled=not args.no_cache
-        )
-
-        print_analysis_header(args, log_files)
-
-        response = client.query(prompt)
-        print(response.content)
-
-        print_analysis_footer(args)
-
-    except LLMSwapError as e:
-        print(f"Error: {e}")
-        return 1
-
-
-def cmd_review(args):
-    """Handle 'llmswap review' command"""
-    if not args.file:
-        print("Error: File path is required")
-        return 1
-
-    try:
-        with open(args.file, "r", encoding="utf-8") as f:
-            code_content = f.read()
-    except FileNotFoundError:
-        print(f"Error: File '{args.file}' not found")
-        return 1
-    except Exception as e:
-        print(f"Error reading file: {e}")
-        return 1
-
-    # Simple language detection
-    language = args.language
-    if not language:
-        ext_map = {
-            ".py": "python",
-            ".js": "javascript",
-            ".jsx": "javascript",
-            ".ts": "typescript",
-            ".tsx": "typescript",
-            ".java": "java",
-            ".cpp": "cpp",
-            ".c": "c",
-            ".go": "go",
-            ".rs": "rust",
-        }
-        for ext, lang in ext_map.items():
-            if args.file.endswith(ext):
-                language = lang
-                break
-        if not language:
-            language = "code"
-
-    focus_prompts = {
-        "bugs": "Focus on finding potential bugs, edge cases, and runtime errors",
-        "style": "Focus on code style, readability, and best practices",
-        "security": "Focus on security vulnerabilities and potential exploits",
-        "performance": "Focus on performance optimizations and efficiency",
-        "general": "Provide a comprehensive code review covering all aspects",
-    }
-
-    review_focus = focus_prompts.get(args.focus, focus_prompts["general"])
-
-    prompt = f"""
-Please review this {language} code and provide constructive feedback.
-
-{review_focus}
-
-Code to review:
-```{language}
-{code_content}
-```
-
-Please provide:
-1. Overall assessment
-2. Specific issues found
-3. Suggestions for improvement
-4. Any security concerns
-5. Best practice recommendations
-
-Keep feedback constructive and actionable.
-"""
-
-    try:
-        client = LLMClient(
-            provider=args.provider or "auto", cache_enabled=not args.no_cache
-        )
-        response = client.query(prompt)
-
-        print(f"Code Review ({args.focus} focus):")
-        print("=" * 60)
-        print(response.content)
-
-    except LLMSwapError as e:
-        print(f"Error: {e}")
-        return 1
-
-
-def cmd_debug(args):
-    """Handle 'llmswap debug' command"""
-    if not args.error:
-        print("Error: Error message is required")
-        return 1
-
-    prompt = f"""
-I'm getting an error in my code. Please help me debug this issue.
-
-Error message:
-{args.error}
-
-Please provide:
-1. Explanation of what the error means
-2. Most likely causes of this error
-3. Step-by-step debugging approach
-4. Specific code fixes or suggestions
-5. How to prevent this error in the future
-
-Be practical and specific in your recommendations.
-"""
-
-    try:
-        client = LLMClient(
-            provider=args.provider or "auto", cache_enabled=not args.no_cache
-        )
-        response = client.query(prompt)
-
-        print(f"Debug Analysis:")
-        print("=" * 60)
-        print(response.content)
-
-    except LLMSwapError as e:
-        print(f"Error: {e}")
-        return 1
-
-
-def cmd_compare(args):
-    """Handle 'llmswap compare' command - Provider cost comparison"""
-    try:
-        from .metrics import CostEstimator
-
-        estimator = CostEstimator()
-
-        comparison = estimator.compare_provider_costs(
-            input_tokens=args.input_tokens, output_tokens=args.output_tokens
-        )
-
-        if args.format == "json":
-            print(json.dumps(comparison, indent=2))
-        elif args.format == "csv":
-            print("provider,model,total_cost,input_cost,output_cost,confidence")
-            for provider, data in comparison["comparison"].items():
-                print(
-                    f"{provider},{data.get('model','')},{data['total_cost']},{data.get('input_cost',0)},{data.get('output_cost',0)},{data.get('confidence','')}"
-                )
-        else:  # table format (default)
-            print(
-                f"💰 Provider Cost Comparison ({args.input_tokens} input + {args.output_tokens} output tokens)\n⚠️  Estimates only - actual billing may vary"
-            )
-            print("=" * 80)
-            print(
-                f"{'Provider':<12} {'Model':<20} {'Total Cost':<12} {'Savings':<12} {'Confidence'}"
-            )
-            print("-" * 80)
-
-            # Sort by cost for better comparison
-            providers = [(k, v) for k, v in comparison["comparison"].items()]
-            providers.sort(key=lambda x: x[1]["total_cost"])
-
-            max_cost = comparison["most_expensive_cost"]
-            for provider, data in providers:
-                savings = (
-                    ((max_cost - data["total_cost"]) / max_cost * 100)
-                    if max_cost > 0
-                    else 0
-                )
-                savings_str = f"{savings:.1f}%" if savings > 0 else "-"
-                cost_str = f"${data['total_cost']:.6f}"
-
-                print(
-                    f"{provider:<12} {data.get('model','')[:19]:<20} {cost_str:<12} {savings_str:<12} {data.get('confidence','')}"
-                )
-
-            print("-" * 80)
-            print(
-                f"🏆 Cheapest: {comparison['cheapest']} (~${comparison['cheapest_cost']:.6f})"
-            )
-            print(
-                f"💸 Most Expensive: {comparison['most_expensive']} (~${comparison['most_expensive_cost']:.6f})"
-            )
-            print(f"💡 Max Savings: {comparison['max_savings_percentage']:.1f}%")
-
-    except ImportError:
-        print("Error: Analytics features not available. Please check installation.")
-        return 1
-    except Exception as e:
-        print(f"Error: {e}")
-        return 1
-
-
-def cmd_usage(args):
-    """Handle 'llmswap usage' command - Usage statistics"""
-    try:
-        client = LLMClient(analytics_enabled=True)
-        stats = client.get_usage_stats()
-
-        if not stats:
-            print(
-                "No usage data available. Make some queries with analytics enabled first."
-            )
-            return 1
-
-        if args.format == "json":
-            print(json.dumps(stats, indent=2))
-        elif args.format == "csv":
-            print("date,queries,tokens,cost,provider")
-            for day in stats["daily_breakdown"]:
-                for provider, data in day["provider_breakdown"].items():
-                    print(
-                        f"{day['date']},{data['queries']},{data['tokens']},{data['cost']},{provider}"
-                    )
-        else:  # table format (default)
-            print("📊 Usage Statistics")
-            print("=" * 60)
-            print(
-                f"Period: {stats['period']['days']} days ({stats['period']['start_date']} to {stats['period']['end_date']})"
-            )
-            print()
-
-            # Totals
-            totals = stats["totals"]
-            print("📈 Summary:")
-            print(f"  Total Queries: {totals['queries']}")
-            print(f"  Total Tokens:  {totals['tokens']:,}")
-            print(f"  Total Cost:    ~${totals['cost']:.4f} (estimated)")
-            print(f"  Avg per Query: ~${totals['avg_cost_per_query']:.4f} (estimated)")
-            print()
-
-            # Provider breakdown
-            if stats["provider_breakdown"]:
-                print("🏢 By Provider:")
-                print(
-                    f"{'Provider':<12} {'Queries':<8} {'Tokens':<10} {'Cost':<10} {'Avg Response'}"
-                )
-                print("-" * 55)
-                for provider in stats["provider_breakdown"]:
-                    tokens_str = (
-                        f"{provider['tokens']:,}" if provider["tokens"] else "0"
-                    )
-                    cost_str = f"${provider['cost']:.4f}"
-                    response_str = f"{provider['avg_response_time_ms']:.0f}ms"
-                    print(
-                        f"{provider['provider']:<12} {provider['queries']:<8} {tokens_str:<10} {cost_str:<10} {response_str}"
-                    )
-
-    except Exception as e:
-        print(f"Error: {e}")
-        return 1
-
-
-def cmd_generate(args):
-    """Handle 'llmswap generate' command"""
-    if not args.description:
-        print("Error: Description is required")
-        return 1
-
-    # Detect project context
-    cwd = Path.cwd()
-    project_context = ""
-
-    if (cwd / "package.json").exists():
-        project_context = "Node.js project"
-    elif (cwd / "requirements.txt").exists() or (cwd / "setup.py").exists():
-        project_context = "Python project"
-    elif (cwd / "Cargo.toml").exists():
-        project_context = "Rust project"
-    elif (cwd / "pom.xml").exists():
-        project_context = "Java project"
-
-    # Build prompt
-    prompt = f"""Generate a {args.language} command/code for: {args.description}
-    
-    Context: {project_context if project_context else "Generic command line"}
-    
-    Requirements:
-    - Provide ONLY the command/code, no extra explanation
-    - Make it safe and practical
-    - Consider the project context if relevant
-    - If it's a bash command, make sure it's executable
-    """
-
-    if args.explain:
-        prompt += "\n- After the code, add a brief explanation"
-
-    try:
-        client = LLMClient(
-            provider=args.provider or "auto", cache_enabled=not args.no_cache
-        )
-        response = client.query(prompt)
-
-        # Extract code from response (remove markdown if present)
-        content = response.content.strip()
-
-        # Clean up markdown code blocks
-        import re
-
-        code_match = re.search(r"```(?:\w+)?\n(.*?)\n```", content, re.DOTALL)
-        if code_match:
-            generated_code = code_match.group(1).strip()
-        else:
-            generated_code = content
-
-        # Display the generated command/code
-        print(generated_code)
-
-        # Execute option for bash commands
-        if args.execute and args.language == "bash":
-            try:
-                confirm = input(f"\nExecute this command? [y/N]: ").lower().strip()
-                if confirm == "y" or confirm == "yes":
-                    import subprocess
-
-                    result = subprocess.run(
-                        generated_code, shell=True, capture_output=True, text=True
-                    )
-                    if result.stdout:
-                        print("Output:")
-                        print(result.stdout)
-                    if result.stderr:
-                        print("Errors:")
-                        print(result.stderr)
-                    print(f"Exit code: {result.returncode}")
-            except KeyboardInterrupt:
-                print("\nCommand execution cancelled.")
-
-        # Save option
-        if args.save:
-            save_path = Path(args.save)
-            save_path.write_text(generated_code)
-            print(f"Saved to: {save_path}")
-
-            # Make executable if it's a bash script
-            if args.language == "bash" and save_path.suffix == ".sh":
-                import stat
-
-                save_path.chmod(save_path.stat().st_mode | stat.S_IEXEC)
-                print("Made executable")
-
-    except LLMSwapError as e:
-        print(f"Error: {e}")
-        return 1
-    except Exception as e:
-        print(f"Unexpected error: {e}")
-        return 1
-
-
-def cmd_costs(args):
-    """Handle 'llmswap costs' command - Cost analysis and optimization"""
-    try:
-        client = LLMClient(analytics_enabled=True)
-        analysis = client.get_cost_breakdown()
-
-        if not analysis:
-            print(
-                "No cost data available. Make some queries with analytics enabled first."
-            )
-            return 1
-
-        if args.format == "json":
-            print(json.dumps(analysis, indent=2))
-        else:  # table format (default)
-            print("💡 Cost Analysis & Optimization")
-            print("=" * 50)
-
-            # Current spend
-            spend = analysis.get("current_spend", {})
-            print(f"📊 Current Spend: ${spend.get('monthly_total', 0):.2f}/month")
-            print(f"🏆 Cheapest Provider: {spend.get('cheapest_provider', 'N/A')}")
-            print(f"💸 Most Expensive: {spend.get('most_expensive_provider', 'N/A')}")
-            print()
-
-            # Optimization opportunities
-            opt = analysis.get("optimization_opportunities", {})
-            print("💰 Optimization Opportunities:")
-            print(
-                f"  Provider Savings:    ${opt.get('potential_provider_savings', 0):.2f}"
-            )
-            print(f"  Cache Savings Est:   ${opt.get('cache_savings_estimate', 0):.2f}")
-            print(
-                f"  Cache Hit Rate:      {opt.get('overall_cache_hit_rate', 0)*100:.1f}%"
-            )
-            print()
-
-            # Recommendations
-            recommendations = analysis.get("recommendations", [])
-            if recommendations:
-                print("🎯 Recommendations:")
-                for i, rec in enumerate(recommendations, 1):
-                    print(f"  {i}. {rec}")
-
-    except Exception as e:
-        print(f"Error: {e}")
-        return 1
+    finally:
+        if client is not None:
+            client.close()
 
 
 def cmd_providers(args):
     """Handle 'llmswap providers' command"""
-    import os
     import json
+    import os
+
+    from .best_answer import load_customer_env
+
+    load_customer_env()
 
     # If --verify flag is set, use verification module
     if hasattr(args, "verify") and args.verify:
@@ -1310,7 +532,7 @@ def cmd_providers(args):
                 print(f"{row[0]:<12} {row[1]:<12} {row[2]:<10} {row[3]:<15} {row[4]}")
 
         # Print summary
-        print(f"\n📊 Summary:")
+        print("\n📊 Summary:")
         print(f"  • Total: {summary['total']}")
         print(f"  • Verified: {summary['verified']}")
         print(f"  • Invalid Keys: {summary['invalid']}")
@@ -1319,7 +541,7 @@ def cmd_providers(args):
 
         # Print recommendations
         if recommendations:
-            print(f"\n💡 Recommendations:")
+            print("\n💡 Recommendations:")
             for rec in recommendations:
                 print(f"  • {rec['provider']}: {rec['action']}")
 
@@ -1368,13 +590,22 @@ def cmd_providers(args):
                     status_detail = f"{', '.join(missing)} missing"
 
             elif provider == "ollama":
-                # Check if Ollama is running
+                # Check if Ollama is running via hardened DNS-pinned transport
                 try:
-                    import requests
-
-                    response = requests.get(
-                        "http://localhost:11434/api/tags", timeout=2
+                    from .provider_platform.transport import (
+                        HTTPTransportConfig,
+                        SyncHTTPTransport,
                     )
+
+                    base_url = (
+                        os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+                        or "http://localhost:11434"
+                    )
+                    transport_cfg = HTTPTransportConfig(
+                        base_url, timeout_seconds=2.0, connect_timeout_seconds=2.0
+                    )
+                    with SyncHTTPTransport(transport_cfg) as transport:
+                        response = transport.request("GET", "/api/tags")
                     if response.status_code == 200:
                         installed_models = {
                             model_id
@@ -1398,17 +629,17 @@ def cmd_providers(args):
                     else:
                         status = "⚠️ NOT RUNNING"
                         status_detail = "Local server not responding"
-                except:
+                except Exception:
                     status = "⚠️ NOT RUNNING"
                     status_detail = "Local server not running"
 
             else:
-                env_key = PROVIDER_SPECS[provider].env_key
-                if env_key and os.getenv(env_key):
+                env_keys = get_provider_credential_env_keys(provider)
+                if env_keys and resolve_provider_api_key(provider):
                     status = "✅ CONFIGURED"
                     available_count += 1
                 else:
-                    status_detail = f"{env_key} missing"
+                    status_detail = f"{' or '.join(env_keys)} missing"
 
             providers_data.append(
                 [provider.upper(), default_model, status, status_detail]
@@ -1430,7 +661,7 @@ def cmd_providers(args):
             try:
                 from tabulate import tabulate
 
-                print(f"🤖 llmswap Provider Status Report")
+                print("🤖 llmswap Provider Status Report")
                 print(f"{'='*60}")
 
                 headers = ["Provider", "Default Model", "Status", "Issue"]
@@ -1438,7 +669,7 @@ def cmd_providers(args):
                 print(table)
             except ImportError:
                 # Fallback to simple formatting if tabulate not available
-                print(f"🤖 llmswap Provider Status Report")
+                print("🤖 llmswap Provider Status Report")
                 print(f"{'='*60}")
                 print(
                     f"{'Provider':<12} {'Default Model':<25} {'Status':<15} {'Issue'}"
@@ -1451,9 +682,9 @@ def cmd_providers(args):
                 f"\n📊 Summary: {available_count}/{len(provider_order)} providers available"
             )
             print(
-                f"💡 Use: llmswap config set provider.models.<provider> <model> to change defaults"
+                "💡 Use: llmswap config set provider.models.<provider> <model> to change defaults"
             )
-            print(f"💡 Use: export <PROVIDER>_API_KEY=<key> to configure providers")
+            print("💡 Use: export <PROVIDER>_API_KEY=<key> to configure providers")
 
         return 0
 
@@ -1638,149 +869,6 @@ def cmd_config(args):
         return 1
 
 
-def cmd_workspace(args):
-    from llmswap.workspace.manager import WorkspaceManager
-    from llmswap.workspace.detector import WorkspaceDetector
-    from llmswap.workspace.registry import WorkspaceRegistry
-    from tabulate import tabulate
-
-    if args.workspace_action == "init":
-        project_path = Path.cwd()
-        manager = WorkspaceManager(project_path)
-
-        try:
-            workspace_data = manager.init_workspace(project_name=args.name)
-
-            print(f"✅ Workspace initialized: {workspace_data['project_name']}")
-            print(f"📁 Workspace ID: {workspace_data['workspace_id']}")
-            print(
-                f"💾 Location: ~/.llmswap/workspaces/{workspace_data['workspace_id']}/"
-            )
-            print(f"\nCreated files:")
-            print(f"  - workspace.json (metadata)")
-            print(f"  - context.md (project description)")
-            print(f"  - learnings.md (learning journal)")
-            print(f"  - decisions.md (architecture decisions)")
-            print(f"\n💡 Tip: Your project directory stays clean!")
-            print(f"   All workspace data is in ~/.llmswap/workspaces/")
-
-        except FileExistsError:
-            print("❌ Workspace already exists for this project")
-            print(f"   Workspace ID: {manager.workspace_id}")
-            return 1
-
-    elif args.workspace_action == "info":
-        workspace_dir = WorkspaceDetector.detect()
-
-        if not workspace_dir:
-            print("❌ No workspace found in current directory or parents")
-            print("   Run 'llmswap workspace init' to create one")
-            return 1
-
-        workspace_id = workspace_dir.name
-        registry = WorkspaceRegistry()
-        all_workspaces = registry.list_workspaces()
-
-        project_path = None
-        for ws in all_workspaces:
-            if ws["workspace_id"] == workspace_id:
-                project_path = Path(ws["project_path"])
-                break
-
-        if not project_path:
-            print("❌ Workspace found but not in registry")
-            return 1
-
-        manager = WorkspaceManager(project_path)
-
-        try:
-            data = manager.load_workspace()
-
-            print(f"📊 Workspace: {data['project_name']}")
-            print(f"📁 Project Path: {project_path}")
-            print(f"💾 Workspace Location: ~/.llmswap/workspaces/{workspace_id}/")
-            print(f"🆔 Workspace ID: {data['workspace_id']}")
-            print(f"\n📈 Statistics:")
-            print(f"  Total queries: {data['statistics']['total_queries']}")
-            print(f"  Learnings tracked: {data['statistics']['learnings_count']}")
-            print(f"  Decisions recorded: {data['statistics']['decisions_count']}")
-            print(f"\n⚙️  Settings:")
-            print(f"  Default mentor: {data.get('default_mentor', 'guru')}")
-            if data.get("mentor_alias"):
-                print(f"  Mentor alias: {data['mentor_alias']}")
-            if data.get("tags"):
-                print(f"  Tags: {', '.join(data['tags'])}")
-
-        except Exception as e:
-            print(f"❌ Error loading workspace: {e}")
-            return 1
-
-    elif args.workspace_action == "list":
-        registry = WorkspaceRegistry()
-        workspaces = registry.list_workspaces()
-
-        if not workspaces:
-            print("No workspaces found.")
-            print("Run 'llmswap workspace init' in a project directory to create one.")
-            return
-
-        table_data = []
-        for ws in workspaces:
-            table_data.append(
-                [ws["project_name"], ws["project_path"], ws["last_accessed"][:10]]
-            )
-
-        headers = ["Project", "Path", "Last Used"]
-        print(tabulate(table_data, headers=headers, tablefmt="grid"))
-
-    elif args.workspace_action == "journal":
-        workspace_dir = WorkspaceDetector.detect()
-
-        if not workspace_dir:
-            print("❌ No workspace found")
-            return 1
-
-        learnings_file = workspace_dir / "learnings.md"
-
-        if not learnings_file.exists():
-            print("No learnings recorded yet.")
-            return
-
-        content = learnings_file.read_text()
-        print(content)
-
-    elif args.workspace_action == "decisions":
-        workspace_dir = WorkspaceDetector.detect()
-
-        if not workspace_dir:
-            print("❌ No workspace found")
-            return 1
-
-        decisions_file = workspace_dir / "decisions.md"
-
-        if not decisions_file.exists():
-            print("No decisions recorded yet.")
-            return
-
-        content = decisions_file.read_text()
-        print(content)
-
-    elif args.workspace_action == "context":
-        workspace_dir = WorkspaceDetector.detect()
-
-        if not workspace_dir:
-            print("❌ No workspace found")
-            return 1
-
-        context_file = workspace_dir / "context.md"
-
-        import subprocess
-        import os
-
-        editor = os.environ.get("EDITOR", "nano")
-        subprocess.call([editor, str(context_file)])
-
-
 def cmd_web(args):
     """Handle 'llmswap web' command"""
     # Check if Flask is available
@@ -1805,7 +893,7 @@ def cmd_web(args):
         start_server(
             host=args.host,
             port=args.port,
-            debug=args.debug,
+            debug=False,
             open_browser=not args.no_browser,
         )
     except KeyboardInterrupt:
@@ -1816,52 +904,208 @@ def cmd_web(args):
         return 1
 
 
+def cmd_shadow(args):
+    """Replay a sample dataset against baseline and candidate models to verify swap parity."""
+    from .best_answer import load_customer_env
+    from .shadow import load_shadow_dataset, run_shadow_eval
+
+    load_customer_env()
+    try:
+        samples = load_shadow_dataset(args.dataset)
+        report = run_shadow_eval(
+            samples,
+            baseline=args.baseline,
+            candidate=args.candidate,
+            data_policy=args.data_policy,
+            min_parity=args.min_parity,
+        )
+        if args.format == "json":
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(f"Shadow Eval: {report.baseline} vs {report.candidate}")
+            print(
+                f"Passed: {report.passed_count}/{report.sample_count} "
+                f"({report.parity_rate * 100:.1f}%) | "
+                f"Schema pass: {report.schema_pass_rate * 100:.1f}% | "
+                f"Recommendation: {report.recommendation}"
+            )
+            for case in report.cases:
+                mark = "PASS" if case.passed else "FAIL"
+                print(
+                    f"  [{mark}] {case.sample_id}: score={case.parity_score:.2f} "
+                    f"({'; '.join(case.reasons)})"
+                )
+        return 0 if report.recommendation == "swap_safe" else 1
+    except (LLMSwapError, ValueError, OSError, json.JSONDecodeError) as error:
+        if getattr(args, "format", "text") == "json":
+            print(
+                json.dumps(
+                    {"error": type(error).__name__, "message": str(error)}, indent=2
+                )
+            )
+        else:
+            print(f"Error: {error}")
+        return 1
+
+
 def cmd_mcp(args):
     """Connect to an MCP server using the natural-language MCP client."""
     from .cli.mcp_cli import NaturalLanguageMCPSession
+    from .security import safe_error_string
 
-    session = NaturalLanguageMCPSession(
-        url=args.url,
-        command=args.mcp_server_command,
-        provider=args.mcp_provider or args.provider or "auto",
-        model=args.model,
-        api_key=args.api_key,
-        quiet=args.mcp_quiet or args.quiet,
-        no_color=args.no_color,
-    )
+    session = None
     try:
+        session = NaturalLanguageMCPSession(
+            url=args.url,
+            command=args.mcp_server_command,
+            provider=args.mcp_provider or args.provider or "auto",
+            model=args.model,
+            api_key=None,
+            quiet=args.mcp_quiet or args.quiet,
+            no_color=args.no_color,
+            auto_approve=args.yes,
+            allow_private_network=args.allow_private_network,
+            data_policy=args.data_policy,
+        )
         session.run()
         return 0
+    except Exception as error:
+        print(f"MCP session failed: {safe_error_string(error)}", file=sys.stderr)
+        return 1
     finally:
-        session.close()
+        if session is not None:
+            session.close()
+
+
+def cmd_models(args):
+    """List, sync, or check model lifecycle and capabilities."""
+    from .catalog import (
+        BUILTIN_TIER_ALIASES,
+        check_model_lifecycle,
+        list_catalog_models,
+        sync_catalog,
+    )
+    from .routing import configured_models
+
+    action = args.models_action
+    try:
+        if action == "sync":
+            summary = sync_catalog(
+                providers=[args.provider] if args.provider else None,
+                include_remote=bool(args.remote or args.remote_url),
+                remote_url=args.remote_url,
+                timeout_seconds=float(args.timeout),
+            )
+            if args.format == "json":
+                print(json.dumps(summary, indent=2))
+            else:
+                print(f"Synced catalog cache: {summary['cache_path']}")
+                print(f"Total cached models: {summary['total_models']}")
+                for source, count in sorted(summary["synced_counts"].items()):
+                    print(f"  - {source}: {count} models")
+                for source, err in sorted(summary["errors"].items()):
+                    print(f"  ! {source}: {err}")
+            return 0 if not summary["errors"] or summary["synced_counts"] else 1
+
+        if action == "check":
+            models_map = configured_models()
+            selected = [args.provider] if args.provider else list(models_map.keys())
+            report = []
+            has_warnings = False
+            for prov in selected:
+                model_id = models_map.get(prov)
+                if not model_id:
+                    continue
+                lifecycle = check_model_lifecycle(prov, model_id)
+                entry = lifecycle.to_dict()
+                report.append(entry)
+                if lifecycle.is_deprecated_or_retired:
+                    has_warnings = True
+            if args.format == "json":
+                print(
+                    json.dumps(
+                        {"has_warnings": has_warnings, "models": report}, indent=2
+                    )
+                )
+            else:
+                for entry in report:
+                    status = entry["status"].upper()
+                    extra = ""
+                    if entry.get("sunset_date"):
+                        extra += f" (sunset: {entry['sunset_date']})"
+                    if entry.get("replacement"):
+                        extra += f" -> {entry['replacement']}"
+                    print(
+                        f"{entry['provider']:12} {entry['model']:32} [{status}]{extra}"
+                    )
+            return 0
+
+        # Default action: list
+        catalog = list_catalog_models(provider=args.provider)
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        "models": catalog,
+                        "tier_aliases": (
+                            {args.provider: BUILTIN_TIER_ALIASES.get(args.provider, {})}
+                            if args.provider
+                            else BUILTIN_TIER_ALIASES
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            for prov, items in catalog.items():
+                aliases = BUILTIN_TIER_ALIASES.get(prov, {})
+                alias_str = ", ".join(f"{k}={v}" for k, v in sorted(aliases.items()))
+                print(f"\n[{prov}] aliases: {alias_str}")
+                for item in items:
+                    caps = item.get("capabilities", {})
+                    flags = [
+                        label
+                        for flag, label in (
+                            (caps.get("reasoning"), "reasoning"),
+                            (caps.get("tools"), "tools"),
+                            (caps.get("structured_outputs"), "json"),
+                            (caps.get("vision"), "vision"),
+                        )
+                        if flag
+                    ]
+                    print(f"  {item['id']:32} {item['status']:10} ({', '.join(flags)})")
+        return 0
+    except Exception as exc:
+        if args.format == "json":
+            print(json.dumps({"error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Error: {exc}")
+        return 1
 
 
 def main():
     """Main CLI entry point"""
+    # CLI commands consistently discover project/home credentials while
+    # preserving explicitly exported environment variables.
+    from .best_answer import load_customer_env
+
+    load_customer_env()
     parser = argparse.ArgumentParser(
         prog="llmswap",
-        description="Ask, compare, and synthesize answers across LLM providers",
+        description="Zero-trust, in-process LLM and MCP policy runtime CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  llmswap run "Summarize this decision" --profile balanced
+  llmswap run "Extract the invoice" --schema invoice.schema.json
+  llmswap run "Keep this local" --profile private
   llmswap ask "What is Python?"
   llmswap --provider openai best "Explain this decision"
   llmswap chat
   llmswap mcp --command npx -y @modelcontextprotocol/server-filesystem /tmp
-  llmswap providers                                           # View all providers status
-  llmswap config set provider.models.cohere command-a-plus-05-2026
-  llmswap review app.py --focus security
-  llmswap debug --error "IndexError: list index out of range"
-  llmswap logs --analyze /var/log/app.log --since "2h ago"
-  
-  # Cost comparison examples
-  llmswap compare --input-tokens 100 --output-tokens 50      # Simple Q&A
-  llmswap compare --input-tokens 1000 --output-tokens 300    # Code review
-  llmswap compare --input-tokens 3000 --output-tokens 800    # Document analysis
-  llmswap compare --input-tokens 500 --output-tokens 2000    # Creative writing
-  
-  llmswap usage --days 7 --format table
-  llmswap costs
+  llmswap providers
+  llmswap doctor
+  llmswap config show
         """,
     )
 
@@ -1898,42 +1142,75 @@ Examples:
     # Subcommands
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
+    # v6 run command - policy-aware routing and structured results
+    run_parser = subparsers.add_parser(
+        "run", help="Route, protect, and run a request using the v6 runtime"
+    )
+    run_parser.add_argument("prompt", help="Prompt or task to run")
+    run_parser.add_argument(
+        "--profile",
+        choices=["balanced", "quality", "speed", "cost", "private", "research"],
+        default="balanced",
+        help="Routing goal (default: balanced)",
+    )
+    run_parser.add_argument(
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Outbound sensitive-data policy (default: balanced)",
+    )
+    run_parser.add_argument("--schema", help="Path to a JSON Schema output contract")
+    run_parser.add_argument(
+        "--model",
+        help="Exact model for the provider selected with the global --provider option",
+    )
+    run_parser.add_argument(
+        "--schema-retries",
+        type=int,
+        choices=range(0, 4),
+        default=1,
+        help="Bounded repairs for invalid structured output (default: 1)",
+    )
+    run_parser.add_argument(
+        "--reasoning-effort",
+        choices=["none", "minimal", "low", "medium", "high", "max"],
+        help="Portable reasoning effort translated per provider",
+    )
+    run_parser.add_argument("--max-tokens", type=int, help="Max output tokens override")
+    run_parser.add_argument("--temperature", type=float, help="Sampling temperature")
+    run_parser.add_argument("--require-tools", action="store_true")
+    run_parser.add_argument("--require-reasoning", action="store_true")
+    run_parser.add_argument("--local-only", action="store_true")
+    run_parser.add_argument(
+        "--allow-provider", action="append", choices=get_provider_names()
+    )
+    run_parser.add_argument(
+        "--exclude-provider", action="append", choices=get_provider_names()
+    )
+    run_parser.add_argument(
+        "--max-provider-attempts", type=int, choices=range(1, 11), default=3
+    )
+    run_parser.add_argument(
+        "--dry-run", action="store_true", help="Explain without calling a model"
+    )
+    run_parser.add_argument("--explain-route", action="store_true")
+    run_parser.add_argument("--format", choices=["text", "json"], default="text")
+
     # ask command
     ask_parser = subparsers.add_parser("ask", help="Ask a quick question")
     ask_parser.add_argument("question", help="Question to ask")
     ask_parser.add_argument(
-        "--teach",
-        action="store_true",
-        help="Enable teaching mode for detailed explanations",
+        "--reasoning-effort",
+        choices=["none", "minimal", "low", "medium", "high", "max"],
+        help="Portable reasoning effort translated per provider",
     )
+    ask_parser.add_argument("--max-tokens", type=int, help="Max output tokens override")
+    ask_parser.add_argument("--temperature", type=float, help="Sampling temperature")
     ask_parser.add_argument(
-        "--explain",
-        action="store_true",
-        help="Provide detailed explanation (alias for --teach)",
-    )
-    ask_parser.add_argument(
-        "--mentor",
-        choices=["teacher", "mentor", "tutor", "developer", "professor", "buddy"],
-        help="Choose teaching style",
-    )
-    ask_parser.add_argument("--alias", type=str, help="Custom name for your mentor")
-
-    # Age-appropriate explanations
-    ask_parser.add_argument(
-        "--age", type=int, help="Target age for explanation (e.g., 10, 25, 50)"
-    )
-    ask_parser.add_argument(
-        "--audience",
-        type=str,
-        help='Target audience (e.g., "business owner", "student", "child")',
-    )
-    ask_parser.add_argument(
-        "--level",
-        choices=["beginner", "intermediate", "advanced"],
-        help="Knowledge level for explanation",
-    )
-    ask_parser.add_argument(
-        "--explain-to", type=str, dest="explain_to", help="Custom audience description"
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Outbound sensitive-data policy (default: balanced)",
     )
 
     # best command - synthesize independent candidate answers
@@ -1978,175 +1255,29 @@ Examples:
     best_parser.add_argument(
         "--format", choices=["text", "json"], default="text", help="Output format"
     )
+    best_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Total Best Answer deadline in seconds (default: 120, maximum: 600)",
+    )
+    best_parser.add_argument(
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Outbound sensitive-data policy (default: balanced)",
+    )
 
     # chat command
     chat_parser = subparsers.add_parser("chat", help="Start interactive chat")
     chat_parser.add_argument(
-        "--teach", action="store_true", help="Start in teaching mode"
-    )
-    chat_parser.add_argument(
-        "--mentor",
-        choices=["teacher", "mentor", "tutor", "developer", "professor", "buddy"],
-        help="Choose teaching style",
-    )
-    chat_parser.add_argument("--alias", type=str, help="Custom name for your mentor")
-
-    # Age-appropriate explanations for chat
-    chat_parser.add_argument(
-        "--age", type=int, help="Set default age context for explanations"
-    )
-    chat_parser.add_argument(
-        "--audience", type=str, help="Set default audience context"
-    )
-    chat_parser.add_argument(
-        "--level",
-        choices=["beginner", "intermediate", "advanced"],
-        help="Set default knowledge level",
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Outbound sensitive-data policy (default: balanced)",
     )
 
-    # review command
-    review_parser = subparsers.add_parser("review", help="Review code with AI")
-    review_parser.add_argument("file", help="File to review")
-    review_parser.add_argument(
-        "--focus",
-        "-f",
-        choices=["bugs", "style", "security", "performance", "general"],
-        default="general",
-        help="Review focus area",
-    )
-    review_parser.add_argument("--language", "-l", help="Programming language")
-
-    # debug command
-    debug_parser = subparsers.add_parser("debug", help="Debug errors with AI")
-    debug_parser.add_argument(
-        "--error", "-e", required=True, help="Error message to analyze"
-    )
-
-    # logs command - Advanced log analysis
-    logs_parser = subparsers.add_parser("logs", help="Advanced AI-powered log analysis")
-    logs_parser.add_argument(
-        "--analyze", help="Log file(s) to analyze (comma-separated for multiple)"
-    )
-
-    # Time-based filtering
-    logs_parser.add_argument(
-        "--since", help='Time range: "2h ago", "10m ago", "1d ago"'
-    )
-    logs_parser.add_argument(
-        "--between",
-        help='Time range: "10:00-14:00" or "2025-01-17 10:00 to 2025-01-17 14:00"',
-    )
-    logs_parser.add_argument(
-        "--timerange", help='Specific time range: "9AM-11AM", "last 4 hours"'
-    )
-
-    # ID-based tracking
-    logs_parser.add_argument("--request-id", help="Track specific request ID")
-    logs_parser.add_argument("--user-id", help="Track specific user ID")
-    logs_parser.add_argument("--session-id", help="Track specific session ID")
-    logs_parser.add_argument("--trace-id", help="Track specific trace/correlation ID")
-    logs_parser.add_argument("--transaction-id", help="Track specific transaction ID")
-
-    # Term-based filtering
-    logs_parser.add_argument(
-        "--terms", help='Search terms (comma-separated): "error,timeout,failed"'
-    )
-    logs_parser.add_argument("--exclude-terms", help="Exclude terms (comma-separated)")
-    logs_parser.add_argument(
-        "--level", help='Log level filter: "error", "warn", "info", "debug"'
-    )
-
-    # Advanced filtering
-    logs_parser.add_argument("--ip", help="Filter by IP address")
-    logs_parser.add_argument("--component", help="Filter by component/service name")
-    logs_parser.add_argument(
-        "--correlate", action="store_true", help="Enable cross-log correlation analysis"
-    )
-
-    # Output options
-    logs_parser.add_argument(
-        "--format",
-        choices=["summary", "detailed", "timeline"],
-        default="summary",
-        help="Analysis output format",
-    )
-    logs_parser.add_argument(
-        "--max-lines",
-        type=int,
-        default=10000,
-        help="Maximum log lines to analyze (default: 10000)",
-    )
-
-    # Analytics commands - new v4.0.0 features
-
-    # compare command - Provider cost comparison
-    compare_parser = subparsers.add_parser("compare", help="Compare provider costs")
-    compare_parser.add_argument(
-        "--input-tokens",
-        type=int,
-        default=500,
-        help="Input tokens: Simple Q&A=100, Code review=1000, Document analysis=3000",
-    )
-    compare_parser.add_argument(
-        "--output-tokens",
-        type=int,
-        default=300,
-        help="Output tokens: Brief answer=50, Explanation=300, Detailed analysis=800",
-    )
-    compare_parser.add_argument(
-        "--format",
-        choices=["table", "json", "csv"],
-        default="table",
-        help="Output format",
-    )
-
-    # usage command - Usage statistics
-    usage_parser = subparsers.add_parser("usage", help="Show usage statistics")
-    usage_parser.add_argument(
-        "--format",
-        choices=["table", "json", "csv"],
-        default="table",
-        help="Output format",
-    )
-    usage_parser.add_argument(
-        "--days", type=int, default=30, help="Number of days to analyze (default: 30)"
-    )
-
-    # generate command - Generate commands/code from description
-    generate_parser = subparsers.add_parser(
-        "generate", help="Generate commands or code from natural language"
-    )
-    generate_parser.add_argument(
-        "description", help="Natural language description of what you want to generate"
-    )
-    generate_parser.add_argument(
-        "--language",
-        "-l",
-        default="bash",
-        help="Target language/type (bash, python, javascript, etc.)",
-    )
-    generate_parser.add_argument(
-        "--execute",
-        "-x",
-        action="store_true",
-        help="Ask to execute the generated command (bash only)",
-    )
-    generate_parser.add_argument(
-        "--explain",
-        action="store_true",
-        help="Include explanation with the generated code",
-    )
-    generate_parser.add_argument("--save", "-s", help="Save generated code to file")
-
-    # costs command - Cost analysis and optimization
-    costs_parser = subparsers.add_parser(
-        "costs", help="Analyze costs and get optimization suggestions"
-    )
-    costs_parser.add_argument(
-        "--format", choices=["table", "json"], default="table", help="Output format"
-    )
-
-    # config command - Configuration management
+    # config command - Configuration management (consolidated single block)
     config_parser = subparsers.add_parser("config", help="Manage llmswap configuration")
     config_parser.add_argument(
         "config_action",
@@ -2166,6 +1297,20 @@ Examples:
     )
     config_parser.add_argument(
         "key", nargs="?", help="Configuration key (e.g., provider.default)"
+    )
+    config_parser.add_argument(
+        "value", nargs="?", help="Configuration value for set action"
+    )
+    config_parser.add_argument(
+        "--file", "-f", help="File path for import/export operations"
+    )
+    config_parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="Merge imported config instead of replacing",
+    )
+    config_parser.add_argument(
+        "--confirm", action="store_true", help="Skip confirmation prompts"
     )
 
     # providers command - Show provider status table
@@ -2210,20 +1355,6 @@ Examples:
     doctor_parser.add_argument(
         "--timeout", type=int, default=10, help="Live-check timeout in seconds"
     )
-    config_parser.add_argument(
-        "value", nargs="?", help="Configuration value for set action"
-    )
-
-    # workspace command - Manage project workspaces
-    workspace_parser = subparsers.add_parser(
-        "workspace", help="Manage project workspaces"
-    )
-    workspace_parser.add_argument(
-        "workspace_action",
-        choices=["init", "info", "list", "journal", "decisions", "context"],
-        help="Workspace action to perform",
-    )
-    workspace_parser.add_argument("--name", "-n", help="Project name for init")
 
     # web command
     web_parser = subparsers.add_parser(
@@ -2235,7 +1366,6 @@ Examples:
     web_parser.add_argument(
         "--port", type=int, default=5005, help="Port to listen on (default: 5005)"
     )
-    web_parser.add_argument("--debug", action="store_true", help="Enable debug mode")
     web_parser.add_argument(
         "--no-browser", action="store_true", help="Do not automatically open browser"
     )
@@ -2245,9 +1375,7 @@ Examples:
         "mcp", help="Chat with an MCP server using natural language"
     )
     mcp_connection = mcp_parser.add_mutually_exclusive_group(required=True)
-    mcp_connection.add_argument(
-        "--url", help="Legacy remote MCP URL (experimental; not Streamable HTTP)"
-    )
+    mcp_connection.add_argument("--url", help="Remote MCP Streamable HTTP URL")
     mcp_connection.add_argument(
         "--command",
         dest="mcp_server_command",
@@ -2263,25 +1391,91 @@ Examples:
     )
     mcp_parser.add_argument("--model", help="Specific model ID")
     mcp_parser.add_argument(
-        "--api-key", help="Provider API key (environment variable preferred)"
-    )
-    mcp_parser.add_argument(
         "--quiet", dest="mcp_quiet", action="store_true", help="Minimal output"
     )
     mcp_parser.add_argument(
         "--no-color", action="store_true", help="Disable colors and rich UI"
     )
-
-    config_parser.add_argument(
-        "--file", "-f", help="File path for import/export operations"
-    )
-    config_parser.add_argument(
-        "--merge",
+    mcp_parser.add_argument(
+        "--yes",
         action="store_true",
-        help="Merge imported config instead of replacing",
+        help="Approve read-only MCP tool calls for this session",
     )
-    config_parser.add_argument(
-        "--confirm", action="store_true", help="Skip confirmation prompts"
+    mcp_parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        help="Allow a remote MCP URL with a private IP address",
+    )
+    mcp_parser.add_argument(
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Policy for prompts and MCP tool results sent to the LLM",
+    )
+
+    # shadow / verify command - eval-verified model swapping
+    shadow_parser = subparsers.add_parser(
+        "shadow",
+        aliases=["verify"],
+        help="Replay samples against baseline and candidate models to prove swap parity",
+    )
+    shadow_parser.add_argument(
+        "--baseline", required=True, metavar="PROVIDER:MODEL", help="Baseline target"
+    )
+    shadow_parser.add_argument(
+        "--candidate", required=True, metavar="PROVIDER:MODEL", help="Candidate target"
+    )
+    shadow_parser.add_argument(
+        "--dataset", required=True, help="Path to JSONL or JSON array of replay samples"
+    )
+    shadow_parser.add_argument(
+        "--min-parity",
+        type=float,
+        default=0.85,
+        help="Minimum pass ratio required for swap_safe recommendation (default: 0.85)",
+    )
+    shadow_parser.add_argument(
+        "--data-policy",
+        choices=["balanced", "strict", "redact", "off"],
+        default="balanced",
+        help="Outbound sensitive-data policy (default: balanced)",
+    )
+    shadow_parser.add_argument("--format", choices=["text", "json"], default="text")
+
+    # models command - list, sync, and check model lifecycle/capabilities
+    models_parser = subparsers.add_parser(
+        "models",
+        help="List known models, sync live provider catalogs, or check deprecations",
+    )
+    models_parser.add_argument(
+        "models_action",
+        nargs="?",
+        choices=["list", "sync", "check"],
+        default="list",
+        help="Action: list (default), sync (opt-in live discovery), or check (deprecations)",
+    )
+    models_parser.add_argument(
+        "--provider",
+        choices=get_provider_names(),
+        help="Limit to one provider",
+    )
+    models_parser.add_argument(
+        "--remote",
+        action="store_true",
+        help="Also fetch community/remote HTTPS JSON catalog (e.g. models.dev)",
+    )
+    models_parser.add_argument(
+        "--remote-url",
+        help="Custom HTTPS catalog JSON URL (overrides LLMSWAP_CATALOG_URL)",
+    )
+    models_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Discovery timeout in seconds (default: 10)",
+    )
+    models_parser.add_argument(
+        "--format", choices=["table", "json"], default="table", help="Output format"
     )
 
     args = parser.parse_args()
@@ -2292,22 +1486,18 @@ Examples:
 
     # Route to command handlers
     commands = {
+        "run": cmd_run,
         "ask": cmd_ask,
         "best": cmd_best,
         "chat": cmd_chat,
-        "review": cmd_review,
-        "debug": cmd_debug,
-        "logs": cmd_logs,
-        "compare": cmd_compare,
-        "usage": cmd_usage,
-        "generate": cmd_generate,
-        "costs": cmd_costs,
         "config": cmd_config,
         "providers": cmd_providers,
         "doctor": cmd_doctor,
-        "workspace": cmd_workspace,
+        "models": cmd_models,
         "web": cmd_web,
         "mcp": cmd_mcp,
+        "shadow": cmd_shadow,
+        "verify": cmd_shadow,
     }
 
     return commands[args.command](args)

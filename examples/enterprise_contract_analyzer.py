@@ -22,14 +22,11 @@ Usage:
 
 import sys
 from pathlib import Path
+
 from llmswap import LLMClient
 
-# Multi-provider strategy
-CLAUDE = LLMClient(provider="anthropic")  # Deep analysis
-GEMINI = LLMClient(provider="gemini")     # Fast extraction
 
-
-def extract_key_terms(contract_text: str) -> dict:
+def extract_key_terms(contract_text: str, client: LLMClient) -> dict:
     """Fast extraction with cheap provider (Gemini)."""
 
     prompt = f"""Extract key contract terms as JSON:
@@ -44,16 +41,16 @@ Contract:
 
 Return ONLY JSON, no explanation."""
 
-    response = GEMINI.query(prompt)
+    response = client.query(prompt)
 
     # Parse response (simplified - production would use proper JSON parsing)
     return {
         "raw_terms": response.content,
-        "cost": response.metadata.get('cost', 0.0001)
+        "cost": response.metadata.get("cost", 0.0001),
     }
 
 
-def analyze_risks(contract_text: str) -> dict:
+def analyze_risks(contract_text: str, client: LLMClient) -> dict:
     """Deep risk analysis with premium provider (Claude)."""
 
     prompt = f"""Analyze contract risks for M&A due diligence:
@@ -68,12 +65,9 @@ Contract excerpt:
 
 Be concise, focus on business impact."""
 
-    response = CLAUDE.query(prompt)
+    response = client.query(prompt)
 
-    return {
-        "analysis": response.content,
-        "cost": response.metadata.get('cost', 0.02)
-    }
+    return {"analysis": response.content, "cost": response.metadata.get("cost", 0.02)}
 
 
 def process_contract(file_path: str):
@@ -84,28 +78,35 @@ def process_contract(file_path: str):
     print(f"{'='*60}\n")
 
     # Read contract (simplified - use PyPDF2 for real PDFs)
-    contract_text = Path(file_path).read_text() if file_path.endswith('.txt') else \
-                    "Sample contract text for demonstration"
+    contract_text = (
+        Path(file_path).read_text()
+        if file_path.endswith(".txt")
+        else "Sample contract text for demonstration"
+    )
 
-    # Step 1: Fast extraction (Gemini - $0.0001)
-    print("⚡ Extracting key terms (Gemini)...")
-    terms = extract_key_terms(contract_text)
-    print(f"✅ Terms extracted | Cost: ${terms['cost']:.4f}")
-    print(f"\n{terms['raw_terms'][:200]}...\n")
+    with (
+        LLMClient(provider="gemini", fallback=False, workspace_enabled=False) as gemini,
+        LLMClient(
+            provider="anthropic", fallback=False, workspace_enabled=False
+        ) as claude,
+    ):
+        print("⚡ Extracting key terms (Gemini)...")
+        terms = extract_key_terms(contract_text, gemini)
+        print(f"✅ Terms extracted | Cost: ${terms['cost']:.4f}")
+        print(f"\n{terms['raw_terms'][:200]}...\n")
 
-    # Step 2: Deep analysis (Claude - $0.02)
-    print("🔍 Risk analysis (Claude)...")
-    risks = analyze_risks(contract_text)
-    print(f"✅ Analysis complete | Cost: ${risks['cost']:.4f}")
-    print(f"\n{risks['analysis']}\n")
+        print("🔍 Risk analysis (Claude)...")
+        risks = analyze_risks(contract_text, claude)
+        print(f"✅ Analysis complete | Cost: ${risks['cost']:.4f}")
+        print(f"\n{risks['analysis']}\n")
 
     # Total cost
-    total_cost = terms['cost'] + risks['cost']
+    total_cost = terms["cost"] + risks["cost"]
     traditional_cost = 500.00
     savings = traditional_cost - total_cost
 
     print(f"{'='*60}")
-    print(f"💰 Cost Comparison:")
+    print("💰 Cost Comparison:")
     print(f"   Traditional (lawyer): ${traditional_cost:.2f}")
     print(f"   With llmswap: ${total_cost:.4f}")
     print(f"   Savings: ${savings:.2f} ({(savings/traditional_cost)*100:.1f}%)")

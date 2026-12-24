@@ -9,8 +9,9 @@ WITHOUT tools: LLM says "I don't have access to real-time weather"
 WITH tools: LLM calls YOUR API and gives actual current weather
 """
 
-from llmswap import LLMClient, Tool
 import requests
+
+from llmswap import LLMClient, Tool
 
 
 def create_weather_tool():
@@ -21,15 +22,15 @@ def create_weather_tool():
         parameters={
             "city": {
                 "type": "string",
-                "description": "City name (e.g., 'Tokyo', 'San Francisco', 'London')"
+                "description": "City name (e.g., 'Tokyo', 'San Francisco', 'London')",
             },
             "units": {
                 "type": "string",
                 "description": "Temperature units: 'celsius' or 'fahrenheit'",
-                "enum": ["celsius", "fahrenheit"]
-            }
+                "enum": ["celsius", "fahrenheit"],
+            },
         },
-        required=["city"]
+        required=["city"],
     )
 
 
@@ -49,17 +50,17 @@ def get_current_weather(city: str, units: str = "celsius") -> str:
             return f"Error: Could not fetch weather for {city}"
 
         data = response.json()
-        current = data['current_condition'][0]
+        current = data["current_condition"][0]
 
         # Convert temperature if needed
-        temp_c = int(current['temp_C'])
-        temp_f = int(current['temp_F'])
+        temp_c = int(current["temp_C"])
+        temp_f = int(current["temp_F"])
         temp = temp_f if units == "fahrenheit" else temp_c
         unit_symbol = "°F" if units == "fahrenheit" else "°C"
 
-        weather_desc = current['weatherDesc'][0]['value']
-        humidity = current['humidity']
-        wind_speed = current['windspeedKmph']
+        weather_desc = current["weatherDesc"][0]["value"]
+        humidity = current["humidity"]
+        wind_speed = current["windspeedKmph"]
 
         return f"Weather in {city}: {temp}{unit_symbol}, {weather_desc}. Humidity: {humidity}%, Wind: {wind_speed} km/h"
 
@@ -69,25 +70,25 @@ def get_current_weather(city: str, units: str = "celsius") -> str:
 
 def demonstrate_without_tools():
     """Show what happens WITHOUT tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITHOUT Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
 
     # Ask about real-time weather
     response = client.chat("What's the current weather in Tokyo right now?")
 
-    print(f"\nUser: What's the current weather in Tokyo right now?")
+    print("\nUser: What's the current weather in Tokyo right now?")
     print(f"\nLLM: {response.content}")
-    print(f"\n❌ Problem: LLM doesn't have access to real-time data!")
+    print("\n❌ Problem: LLM doesn't have access to real-time data!")
 
 
 def demonstrate_with_tools():
     """Show what happens WITH tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITH Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
     weather_tool = create_weather_tool()
@@ -99,7 +100,7 @@ def demonstrate_with_tools():
     response = client.chat(user_query, tools=[weather_tool])
 
     # Check if LLM wants to use the tool
-    tool_calls = response.metadata.get('tool_calls', [])
+    tool_calls = response.metadata.get("tool_calls", [])
 
     if not tool_calls:
         print(f"\nLLM: {response.content}")
@@ -117,25 +118,39 @@ def demonstrate_with_tools():
     # Send result back to LLM for natural language response
     messages = [
         {"role": "user", "content": user_query},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": tool_call.id,
-             "name": tool_call.name, "input": tool_call.arguments}
-        ]},
-        {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tool_call.id, "content": weather_data}
-        ]}
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tool_call.id,
+                    "name": tool_call.name,
+                    "input": tool_call.arguments,
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_call.id,
+                    "content": weather_data,
+                }
+            ],
+        },
     ]
 
     final_response = client.chat(messages, tools=[weather_tool])
     print(f"\nLLM: {final_response.content}")
-    print(f"\n✅ Success: LLM used YOUR function to get real weather data!")
+    print("\n✅ Success: LLM used YOUR function to get real weather data!")
 
 
 def main():
     """Run the weather API example."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("Real-Time Weather API Example")
-    print("="*60)
+    print("=" * 60)
     print("\nThis shows why tool calling is essential:")
     print("- LLM doesn't have access to real-time weather")
     print("- LLM needs YOUR function to fetch current data")
@@ -145,9 +160,9 @@ def main():
     demonstrate_without_tools()
     demonstrate_with_tools()
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("Key Takeaway")
-    print("="*60)
+    print("=" * 60)
     print("\n💡 Tool calling lets LLM access YOUR real-time data")
     print("   - Weather APIs")
     print("   - Your database")

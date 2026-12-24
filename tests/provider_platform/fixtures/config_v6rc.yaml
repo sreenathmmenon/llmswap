@@ -1,0 +1,26 @@
+config_version: 3
+provider:
+  default: openai
+  fallback_order:
+    - openai
+    - ollama
+  models:
+    openai: gpt-4o-mini
+    ollama: customer-v6:latest
+    sarvam: customer-v6-sarvam
+deployments:
+  company-proxy:
+    provider: openai
+    credential_env: COMPANY_LLM_KEY
+    routing_owner: upstream
+    region: ap-south
+catalog:
+  remote_enabled: true
+security:
+  data_policy: strict
+  mcp:
+    approve_tools: true
+    inherit_environment: false
+    allow_private_network: false
+output:
+  permissions: "600"

@@ -1,17 +1,28 @@
-import pytest
-import os
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock
+
+import pytest
 
 
 @pytest.fixture
 def mock_env_vars(monkeypatch):
     """Mock environment variables for testing"""
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("OLLAMA_URL", raising=False)
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "COHERE_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "WATSONX_API_KEY",
+        "WATSONX_PROJECT_ID",
+        "GROQ_API_KEY",
+        "XAI_API_KEY",
+        "SARVAM_API_KEY",
+        "OLLAMA_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

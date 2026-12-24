@@ -1,10 +1,10 @@
 """Exception classes for llmswap."""
 
+from typing import Any, Dict, Optional
+
 
 class LLMSwapError(Exception):
     """Base exception for llmswap."""
-
-    pass
 
 
 class ProviderError(LLMSwapError):
@@ -15,8 +15,8 @@ class ProviderError(LLMSwapError):
         provider: str,
         message: str,
         error_type: str = "unknown",
-        status_code: int = None,
-        context: dict = None,
+        status_code: Optional[int] = None,
+        context: Optional[Dict[str, Any]] = None,
     ):
         self.provider = provider
         self.error_type = error_type
@@ -37,9 +37,20 @@ class ProviderError(LLMSwapError):
             msg += "   • Switch provider: client.set_provider('openai')\n"
             msg += "   • Enable fallback: LLMClient(fallback=True)\n"
         elif self.error_type == "authentication":
+            try:
+                from .provider_registry import get_provider_credential_env_keys
+
+                credential_keys = get_provider_credential_env_keys(self.provider)
+            except (ImportError, KeyError):
+                credential_keys = (f"{self.provider.upper()}_API_KEY",)
+            alternate = (
+                f" (or {', '.join(credential_keys[1:])})"
+                if len(credential_keys) > 1
+                else ""
+            )
             msg += "\n💡 Fix authentication:\n"
             msg += (
-                f"   • Set API key: export {self.provider.upper()}_API_KEY=your-key\n"
+                f"   • Set API key: export {credential_keys[0]}=your-key{alternate}\n"
             )
             msg += (
                 f"   • Or: LLMClient(provider='{self.provider}', api_key='your-key')\n"
@@ -56,8 +67,13 @@ class ProviderError(LLMSwapError):
 class RateLimitError(ProviderError):
     """Exception raised when rate limit is exceeded."""
 
-    def __init__(self, provider: str, message: str = None, retry_after: int = None):
-        msg = message or f"Rate limit exceeded"
+    def __init__(
+        self,
+        provider: str,
+        message: Optional[str] = None,
+        retry_after: Optional[int] = None,
+    ):
+        msg = message or "Rate limit exceeded"
         if retry_after:
             msg += f". Retry after {retry_after} seconds"
         super().__init__(provider, msg, error_type="rate_limit")
@@ -67,15 +83,25 @@ class RateLimitError(ProviderError):
 class AuthenticationError(ProviderError):
     """Exception raised for authentication failures."""
 
-    def __init__(self, provider: str, message: str = None):
+    def __init__(
+        self,
+        provider: str,
+        message: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ):
         msg = message or "Authentication failed. Check your API key"
-        super().__init__(provider, msg, error_type="authentication")
+        super().__init__(
+            provider,
+            msg,
+            error_type="authentication",
+            status_code=status_code,
+        )
 
 
 class TimeoutError(ProviderError):
     """Exception raised when request times out."""
 
-    def __init__(self, provider: str, message: str = None):
+    def __init__(self, provider: str, message: Optional[str] = None):
         msg = message or "Request timed out"
         super().__init__(provider, msg, error_type="timeout")
 
@@ -90,7 +116,7 @@ class InvalidRequestError(ProviderError):
 class QuotaExceededError(ProviderError):
     """Exception raised when quota is exceeded."""
 
-    def __init__(self, provider: str, message: str = None):
+    def __init__(self, provider: str, message: Optional[str] = None):
         msg = message or "API quota exceeded"
         super().__init__(provider, msg, error_type="quota_exceeded")
 
@@ -98,22 +124,39 @@ class QuotaExceededError(ProviderError):
 class ConfigurationError(LLMSwapError):
     """Exception raised for configuration errors."""
 
-    pass
-
 
 class AllProvidersFailedError(LLMSwapError):
     """Exception raised when all providers fail."""
-
-    pass
 
 
 class BestAnswerError(LLMSwapError):
     """Exception raised when a Best Answer cannot be produced."""
 
-    pass
-
 
 class CrossProviderSharingError(BestAnswerError):
     """Raised when synthesis would share output without explicit consent."""
 
-    pass
+
+class DataPolicyViolation(LLMSwapError):
+    """Raised before a request when outbound data violates its policy."""
+
+    def __init__(self, categories, destination: str = "provider"):
+        self.categories = tuple(sorted(set(categories)))
+        self.destination = destination
+        summary = ", ".join(self.categories) or "sensitive data"
+        super().__init__(
+            f"Outbound request blocked by data policy: {summary} detected "
+            f"before sending to {destination}."
+        )
+
+
+class StructuredOutputError(LLMSwapError):
+    """Raised when a provider result cannot satisfy a requested JSON schema."""
+
+    def __init__(self, message: str, errors=None):
+        self.errors = list(errors or [])
+        super().__init__(message)
+
+
+class RoutingError(LLMSwapError):
+    """Raised when no configured model satisfies a routing policy."""

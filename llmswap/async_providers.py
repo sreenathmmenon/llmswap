@@ -1,19 +1,41 @@
 """Async provider implementations for llmswap."""
 
 import asyncio
+import inspect
+import json
 import os
 import time
 from abc import ABC, abstractmethod
-from typing import Optional, AsyncIterator
+from contextlib import suppress
+from typing import Any, AsyncIterator, Mapping, Optional
 
+from .capabilities import (
+    build_anthropic_kwargs,
+    build_cohere_kwargs,
+    build_gemini_config_kwargs,
+    build_ollama_payload_options,
+    build_openai_kwargs,
+    normalize_reasoning_effort,
+    resolve_env_reasoning_effort,
+    sanitize_provider_options,
+)
+
+from .exceptions import ConfigurationError, ProviderError
+from .provider_registry import DEFAULT_PROVIDER_MODELS, resolve_provider_api_key
+from .providers import (
+    _cohere_token_usage,
+    _extract_reasoning_content,
+    _response_text,
+    _token_count,
+    classify_provider_error,
+)
 from .response import LLMResponse
-from .exceptions import ProviderError, ConfigurationError
-from .provider_registry import DEFAULT_PROVIDER_MODELS
-from .security import safe_error_string
 
 
 class AsyncBaseProvider(ABC):
     """Base class for async LLM providers."""
+
+    default_model: str
 
     def __init__(self, api_key: Optional[str], model: Optional[str]):
         """Initialize provider with API key and model."""
@@ -26,16 +48,36 @@ class AsyncBaseProvider(ABC):
     @abstractmethod
     async def query(self, prompt: str) -> LLMResponse:
         """Send query to LLM provider."""
-        pass
 
     @abstractmethod
     def is_available(self) -> bool:
         """Check if provider is available and configured."""
-        pass
 
-    async def stream(self, prompt: str) -> AsyncIterator[str]:
+    def stream(self, prompt: str) -> AsyncIterator[str]:
         """Stream response from provider. Override in subclasses that support it."""
         raise NotImplementedError(f"{self.provider_name} doesn't support streaming yet")
+
+    async def close(self) -> None:
+        """Close an SDK transport when the provider owns one."""
+        client = getattr(self, "client", None)
+        close = getattr(client, "aclose", None) or getattr(client, "close", None)
+        if close is None:
+            return
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
+def _openai_usage(response) -> dict[str, int]:
+    usage = getattr(response, "usage", None)
+    input_tokens = _token_count(getattr(usage, "prompt_tokens", 0))
+    output_tokens = _token_count(getattr(usage, "completion_tokens", 0))
+    reported_total = _token_count(getattr(usage, "total_tokens", 0))
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": reported_total or input_tokens + output_tokens,
+    }
 
 
 class AsyncOpenAIProvider(AsyncBaseProvider):
@@ -64,35 +106,57 @@ class AsyncOpenAIProvider(AsyncBaseProvider):
                 "openai package not installed. Run: pip install openai"
             )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_completion_tokens",
+                provider_name="openai",
+            )
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_completion_tokens=4000,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
+            usage = _openai_usage(response)
 
             return LLMResponse(
                 content=content,
                 provider="openai",
                 model=self.model,
                 latency=latency,
+                usage=usage,
                 metadata={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["input_tokens"],
+                    "completion_tokens": usage["output_tokens"],
                     "finish_reason": response.choices[0].finish_reason,
                 },
+                reasoning_content=_extract_reasoning_content(response, "openai"),
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("openai", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("openai", e, self.api_key)
+        raise failure from None
 
     async def stream(self, prompt: str) -> AsyncIterator[str]:
         """Stream response from OpenAI."""
+        stream = None
+        failure = None
         try:
             stream = await self.client.chat.completions.create(
                 model=self.model,
@@ -102,11 +166,20 @@ class AsyncOpenAIProvider(AsyncBaseProvider):
             )
 
             async for chunk in stream:
-                if chunk.choices[0].delta.content is not None:
+                if chunk.choices and chunk.choices[0].delta.content is not None:
                     yield chunk.choices[0].delta.content
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            raise ProviderError("openai", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("openai", e, self.api_key)
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                with suppress(Exception):
+                    await close()
+        if failure is not None:
+            raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
@@ -138,35 +211,59 @@ class AsyncAnthropicProvider(AsyncBaseProvider):
                 "anthropic package not installed. Run: pip install anthropic"
             )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_anthropic_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             response = await self.client.messages.create(
                 model=self.model,
-                max_tokens=4000,
                 messages=[{"role": "user", "content": prompt}],
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.content[0].text
+            content = _response_text(response.content)
+            input_tokens = _token_count(getattr(response.usage, "input_tokens", 0))
+            output_tokens = _token_count(getattr(response.usage, "output_tokens", 0))
+            usage = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            }
 
             return LLMResponse(
                 content=content,
                 provider="anthropic",
                 model=self.model,
                 latency=latency,
+                usage=usage,
                 metadata={
-                    "input_tokens": response.usage.input_tokens,
-                    "output_tokens": response.usage.output_tokens,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
                     "stop_reason": response.stop_reason,
                 },
+                reasoning_content=_extract_reasoning_content(response, "anthropic"),
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("anthropic", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("anthropic", e, self.api_key)
+        raise failure from None
 
     async def stream(self, prompt: str) -> AsyncIterator[str]:
         """Stream response from Anthropic."""
+        failure = None
         try:
             async with self.client.messages.stream(
                 model=self.model,
@@ -176,8 +273,12 @@ class AsyncAnthropicProvider(AsyncBaseProvider):
                 async for text in stream.text_stream:
                     yield text
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            raise ProviderError("anthropic", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("anthropic", e, self.api_key)
+        if failure is not None:
+            raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
@@ -190,11 +291,11 @@ class AsyncGeminiProvider(AsyncBaseProvider):
         self.default_model = DEFAULT_PROVIDER_MODELS["gemini"]
 
         if not api_key:
-            api_key = os.getenv("GEMINI_API_KEY")
+            api_key = resolve_provider_api_key("gemini")
 
         if not api_key:
             raise ConfigurationError(
-                "Gemini API key required. Set GEMINI_API_KEY environment variable."
+                "Gemini API key required. Set GOOGLE_API_KEY or GEMINI_API_KEY."
             )
 
         super().__init__(api_key, model)
@@ -208,121 +309,200 @@ class AsyncGeminiProvider(AsyncBaseProvider):
                 "google-genai package not installed. Run: pip install google-genai"
             )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
-            response = await self.client.aio.models.generate_content(
-                model=self.model, contents=prompt
+            types_module = None
+            try:
+                from google.genai import types as types_module
+            except ImportError:
+                types_module = None
+            config_kwargs = build_gemini_config_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                types_module=types_module,
             )
+            call_kwargs: dict[str, Any] = {"model": self.model, "contents": prompt}
+            if config_kwargs:
+                if types_module is not None and hasattr(
+                    types_module, "GenerateContentConfig"
+                ):
+                    call_kwargs["config"] = types_module.GenerateContentConfig(
+                        **config_kwargs
+                    )
+                else:
+                    call_kwargs["config"] = config_kwargs
+            response = await self.client.aio.models.generate_content(**call_kwargs)
 
             latency = time.time() - start_time
-            content = response.text
+            content = _response_text(response.text)
+            usage_metadata = getattr(response, "usage_metadata", None)
+            input_tokens = _token_count(
+                getattr(usage_metadata, "prompt_token_count", 0)
+            )
+            output_tokens = _token_count(
+                getattr(usage_metadata, "candidates_token_count", 0)
+            )
+            reported_total = _token_count(
+                getattr(usage_metadata, "total_token_count", 0)
+            )
+            usage = {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": reported_total or input_tokens + output_tokens,
+            }
 
             return LLMResponse(
                 content=content,
                 provider="gemini",
                 model=self.model,
                 latency=latency,
+                usage=usage,
                 metadata={
                     "finish_reason": (
-                        response.candidates[0].finish_reason.name
+                        getattr(response.candidates[0].finish_reason, "name", "unknown")
                         if response.candidates
                         else "unknown"
                     ),
                 },
+                reasoning_content=_extract_reasoning_content(response, "gemini"),
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("gemini", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("gemini", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
 
 class AsyncOllamaProvider(AsyncBaseProvider):
-    """Async provider for local Ollama models."""
+    """Async provider for local Ollama models using hardened DNS-pinned HTTP transport."""
 
     def __init__(
         self, model: Optional[str] = None, url: str = "http://localhost:11434"
     ):
         self.default_model = DEFAULT_PROVIDER_MODELS["ollama"]
         super().__init__(None, model)
-        self.url = url
+        from .provider_platform.transport import (
+            AsyncHTTPTransport,
+            HTTPTransportConfig,
+            validate_endpoint_url,
+        )
 
-        try:
-            import httpx
+        self.url = validate_endpoint_url(url.rstrip("/"))
+        self._transport = AsyncHTTPTransport(
+            HTTPTransportConfig(self.url, timeout_seconds=120.0)
+        )
 
-            self.httpx = httpx
-        except ImportError:
-            raise ConfigurationError(
-                "httpx package not installed. Run: pip install httpx"
-            )
-
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
-            async with self.httpx.AsyncClient() as client:
-                response = await client.post(
-                    f"{self.url}/api/generate",
-                    json={"model": self.model, "prompt": prompt, "stream": False},
-                    timeout=120.0,
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "prompt": prompt,
+                "stream": False,
+            }
+            if (
+                reasoning_effort is not None
+                or max_tokens is not None
+                or temperature is not None
+                or provider_options is not None
+                or resolve_env_reasoning_effort() is not None
+            ):
+                top_level, options = build_ollama_payload_options(
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    provider_options=provider_options,
                 )
-                response.raise_for_status()
-
-                result = response.json()
-                latency = time.time() - start_time
-
-                return LLMResponse(
-                    content=result["response"],
-                    provider="ollama",
-                    model=self.model,
-                    latency=latency,
-                    metadata={
-                        "done": result.get("done", False),
-                        "context": result.get("context", []),
-                    },
+                payload["options"] = options
+                payload.update(top_level)
+            response = await self._transport.request(
+                "POST",
+                "/api/generate",
+                json=payload,
+            )
+            if response.status_code >= 400:
+                raise ProviderError(
+                    "ollama", f"Ollama returned HTTP {response.status_code}"
                 )
-        except Exception as e:
+            result = response.json()
             latency = time.time() - start_time
-            raise ProviderError("ollama", safe_error_string(e, self.api_key))
+            content = _response_text(result.get("response"))
+
+            return LLMResponse(
+                content=content,
+                provider="ollama",
+                model=self.model,
+                latency=latency,
+                metadata={
+                    "done": result.get("done", False),
+                    "context": result.get("context", []),
+                },
+                reasoning_content=_extract_reasoning_content(result, "ollama"),
+            )
+        except Exception as e:
+            failure = classify_provider_error("ollama", e, self.api_key)
+        raise failure from None
 
     async def stream(self, prompt: str) -> AsyncIterator[str]:
         """Stream response from Ollama."""
+        failure = None
         try:
-            async with self.httpx.AsyncClient() as client:
-                async with client.stream(
-                    "POST",
-                    f"{self.url}/api/generate",
-                    json={"model": self.model, "prompt": prompt, "stream": True},
-                    timeout=120.0,
-                ) as response:
-                    response.raise_for_status()
+            async with self._transport.stream(
+                "POST",
+                "/api/generate",
+                json={"model": self.model, "prompt": prompt, "stream": True},
+            ) as response:
+                if response.status_code >= 400:
+                    raise ProviderError(
+                        "ollama", f"Ollama returned HTTP {response.status_code}"
+                    )
+                async for line in response.aiter_lines():
+                    if line.strip():
+                        try:
+                            data = json.loads(line)
+                            content = _response_text(data.get("response"))
+                            if content:
+                                yield content
+                            if data.get("done", False):
+                                break
+                        except json.JSONDecodeError:
+                            continue
 
-                    async for line in response.aiter_lines():
-                        if line.strip():
-                            try:
-                                import json
-
-                                data = json.loads(line)
-                                if "response" in data:
-                                    yield data["response"]
-                                if data.get("done", False):
-                                    break
-                            except json.JSONDecodeError:
-                                continue
-
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            raise ProviderError("ollama", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("ollama", e, self.api_key)
+        if failure is not None:
+            raise failure from None
 
     def is_available(self) -> bool:
-        try:
-            import httpx
+        from .provider_registry import probe_ollama
 
-            with httpx.Client() as client:
-                response = client.get(f"{self.url}/api/tags", timeout=5.0)
-                return response.status_code == 200
-        except:
-            return False
+        ok, _status = probe_ollama(self.url, timeout=5.0)
+        return ok
+
+    async def close(self) -> None:
+        await self._transport.close()
 
 
 class AsyncCoherProvider(AsyncBaseProvider):
@@ -345,57 +525,50 @@ class AsyncCoherProvider(AsyncBaseProvider):
             import cohere
 
             self.client = cohere.AsyncClientV2(api_key=self.api_key)
+            self.UserChatMessageV2 = cohere.UserChatMessageV2
         except ImportError:
             raise ConfigurationError(
                 "cohere package not installed. Run: pip install cohere"
             )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_cohere_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             response = await self.client.chat(
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                messages=[self.UserChatMessageV2(content=prompt)],
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.message.content[0].text
+            content = _response_text(response.message.content)
+            usage = _cohere_token_usage(response)
 
             return LLMResponse(
                 content=content,
                 provider="cohere",
                 model=self.model,
                 latency=latency,
-                usage={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
-                metadata={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
+                usage=usage,
+                metadata=usage.copy(),
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("cohere", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("cohere", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
@@ -426,18 +599,34 @@ class AsyncGroqProvider(AsyncBaseProvider):
                 "groq package not installed. Run: pip install groq"
             )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model,
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="groq",
+            )
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
 
             return LLMResponse(
                 content=content,
@@ -462,8 +651,8 @@ class AsyncGroqProvider(AsyncBaseProvider):
                 },
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("groq", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("groq", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
@@ -485,29 +674,52 @@ class AsyncPerplexityProvider(AsyncBaseProvider):
 
         super().__init__(api_key, model)
 
-        try:
-            from openai import AsyncOpenAI
+        from .provider_platform.compatibility import (
+            AsyncOpenAICompatibleClientFacade,
+        )
+        from .provider_platform.presets import get_openai_compatible_preset
 
-            self.client = AsyncOpenAI(
-                api_key=self.api_key, base_url="https://api.perplexity.ai"
-            )
-        except ImportError:
-            raise ConfigurationError(
-                "openai package not installed. Run: pip install openai"
-            )
+        self.client = AsyncOpenAICompatibleClientFacade(
+            get_openai_compatible_preset("perplexity"), api_key
+        )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model,
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="perplexity",
+            )
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
+            metadata = {
+                "input_tokens": (response.usage.prompt_tokens if response.usage else 0),
+                "output_tokens": (
+                    response.usage.completion_tokens if response.usage else 0
+                ),
+            }
+            for field in ("citations", "search_results"):
+                if hasattr(response, field):
+                    metadata[field] = getattr(response, field)
 
             return LLMResponse(
                 content=content,
@@ -522,21 +734,20 @@ class AsyncPerplexityProvider(AsyncBaseProvider):
                         response.usage.completion_tokens if response.usage else 0
                     ),
                 },
-                metadata={
-                    "input_tokens": (
-                        response.usage.prompt_tokens if response.usage else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.completion_tokens if response.usage else 0
-                    ),
-                },
+                metadata=metadata,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("perplexity", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("perplexity", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
+
+    async def close(self) -> None:
+        """Close the reusable provider transport."""
+        await self.client.close()
 
 
 class AsyncWatsonxProvider(AsyncBaseProvider):
@@ -546,20 +757,29 @@ class AsyncWatsonxProvider(AsyncBaseProvider):
         self,
         api_key: str,
         model: Optional[str] = None,
-        project_id: str = None,
+        project_id: Optional[str] = None,
         url: str = "https://eu-de.ml.cloud.ibm.com",
     ):
+        import sys
+
+        if sys.version_info < (3, 10):
+            raise ConfigurationError(
+                "IBM watsonx requires Python 3.10 or newer; use another "
+                "provider on Python 3.9"
+            )
         self.default_model = DEFAULT_PROVIDER_MODELS["watsonx"]
         super().__init__(api_key, model)
         self.project_id = project_id
-        self.url = url
+        from .provider_platform.transport import validate_endpoint_url
+
+        self.url = validate_endpoint_url(url)
 
         # Note: watsonx SDK doesn't have async support yet
         # Execute watsonx sync call in thread executor
         try:
+            from ibm_watsonx_ai import Credentials
             from ibm_watsonx_ai.foundation_models import ModelInference
             from ibm_watsonx_ai.metanames import GenTextParamsMetaNames as GenParams
-            from ibm_watsonx_ai import Credentials
 
             credentials = Credentials(url=self.url, api_key=self.api_key)
 
@@ -583,7 +803,7 @@ class AsyncWatsonxProvider(AsyncBaseProvider):
         start_time = time.time()
         try:
             # Run in executor since watsonx doesn't have native async support
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             response = await loop.run_in_executor(
                 None, self.model_instance.generate_text, prompt
             )
@@ -591,7 +811,7 @@ class AsyncWatsonxProvider(AsyncBaseProvider):
             latency = time.time() - start_time
 
             return LLMResponse(
-                content=response,
+                content=_response_text(response),
                 provider="watsonx",
                 model=self.model,
                 latency=latency,
@@ -600,8 +820,8 @@ class AsyncWatsonxProvider(AsyncBaseProvider):
                 },
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("watsonx", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("watsonx", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None and self.project_id is not None
@@ -614,55 +834,76 @@ class AsyncXAIProvider(AsyncBaseProvider):
         self.default_model = DEFAULT_PROVIDER_MODELS["xai"]
 
         if not api_key:
-            api_key = os.getenv("XAI_API_KEY")
+            api_key = os.getenv("XAI_API_KEY") or os.getenv("GROK_X_AI_API_KEY")
 
         if not api_key:
             raise ConfigurationError(
-                "xAI API key required. Set XAI_API_KEY environment variable."
+                "xAI API key required. Set XAI_API_KEY or GROK_X_AI_API_KEY environment variable."
             )
 
         super().__init__(api_key, model)
 
-        try:
-            from openai import AsyncOpenAI
+        from .provider_platform.compatibility import (
+            AsyncOpenAICompatibleClientFacade,
+        )
+        from .provider_platform.presets import get_openai_compatible_preset
 
-            self.client = AsyncOpenAI(
-                api_key=self.api_key, base_url="https://api.x.ai/v1"
-            )
-        except ImportError:
-            raise ConfigurationError(
-                "openai package not installed. Run: pip install openai"
-            )
+        self.client = AsyncOpenAICompatibleClientFacade(
+            get_openai_compatible_preset("xai"), api_key
+        )
 
-    async def query(self, prompt: str) -> LLMResponse:
+    async def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="xai",
+            )
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
+            usage = _openai_usage(response)
 
             return LLMResponse(
                 content=content,
                 provider="xai",
                 model=self.model,
                 latency=latency,
+                usage=usage,
                 metadata={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["input_tokens"],
+                    "completion_tokens": usage["output_tokens"],
                     "finish_reason": response.choices[0].finish_reason,
                 },
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("xai", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("xai", e, self.api_key)
+        raise failure from None
 
     async def stream(self, prompt: str) -> AsyncIterator[str]:
         """Stream response from xAI."""
+        stream = None
+        failure = None
         try:
             stream = await self.client.chat.completions.create(
                 model=self.model,
@@ -672,18 +913,33 @@ class AsyncXAIProvider(AsyncBaseProvider):
             )
 
             async for chunk in stream:
-                if chunk.choices[0].delta.content is not None:
+                if chunk.choices and chunk.choices[0].delta.content is not None:
                     yield chunk.choices[0].delta.content
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            raise ProviderError("xai", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("xai", e, self.api_key)
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                with suppress(Exception):
+                    await close()
+        if failure is not None:
+            raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
+    async def close(self) -> None:
+        """Close the reusable provider transport."""
+        await self.client.close()
+
 
 class AsyncSarvamProvider(AsyncBaseProvider):
-    """Async provider for Sarvam AI models."""
+    """Async provider for Sarvam AI models using hardened DNS-pinned HTTP transport."""
+
+    MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         self.default_model = DEFAULT_PROVIDER_MODELS["sarvam"]
@@ -698,25 +954,25 @@ class AsyncSarvamProvider(AsyncBaseProvider):
 
         super().__init__(api_key, model)
         self.base_url = "https://api.sarvam.ai/v1"
+        from .provider_platform.transport import AsyncHTTPTransport, HTTPTransportConfig
+
+        self._transport = AsyncHTTPTransport(
+            HTTPTransportConfig(
+                self.base_url,
+                timeout_seconds=60.0,
+                max_response_bytes=self.MAX_RESPONSE_BYTES,
+            ),
+            sensitive_values=(str(self.api_key or ""),),
+        )
 
     async def query(self, prompt: str, **kwargs) -> LLMResponse:
-        """Query Sarvam AI models asynchronously.
-
-        Supports:
-        - sarvam-105b: Flagship chat model
-        - sarvam-30b: Balanced chat model
-        - mayura: Translation model
-        - sarvam-translate: Translation service
-        """
+        """Query Sarvam AI models asynchronously via hardened HTTP transport."""
         start_time = time.time()
 
         try:
-            import aiohttp
-
-            # Determine endpoint based on model
             if self.model in ["mayura", "sarvam-translate"]:
-                # Translation models
-                endpoint = f"{self.base_url}/translate"
+                path = "/translate"
+                endpoint = f"{self.base_url}{path}"
                 payload = {
                     "input": prompt,
                     "source_language_code": kwargs.get("source_language", "en-IN"),
@@ -725,43 +981,64 @@ class AsyncSarvamProvider(AsyncBaseProvider):
                     "enable_preprocessing": kwargs.get("enable_preprocessing", True),
                 }
             else:
-                # Chat model (Sarvam-30B / Sarvam-105B)
-                endpoint = f"{self.base_url}/chat/completions"
+                path = "/chat/completions"
+                endpoint = f"{self.base_url}{path}"
+                effort = normalize_reasoning_effort(
+                    kwargs.get("reasoning_effort")
+                    if kwargs.get("reasoning_effort") is not None
+                    else resolve_env_reasoning_effort()
+                )
+                extra = sanitize_provider_options(
+                    kwargs.get("provider_options"), "sarvam"
+                )
                 payload = {
                     "model": self.model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": kwargs.get("max_tokens", 4000),
-                    "reasoning_effort": kwargs.get("reasoning_effort"),
+                    "max_tokens": kwargs.get("max_tokens") or 4000,
                 }
+                if kwargs.get("temperature") is not None:
+                    payload["temperature"] = float(kwargs["temperature"])
+                if effort is not None and "reasoning_effort" not in extra:
+                    payload["reasoning_effort"] = effort
+                payload.update(extra)
 
+            api_key = self.api_key
+            if api_key is None:
+                raise ConfigurationError("Sarvam API key is not configured")
             headers = {
-                "api-subscription-key": self.api_key,
+                "api-subscription-key": api_key,
                 "Content-Type": "application/json",
             }
 
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    endpoint, json=payload, headers=headers
-                ) as response:
-                    response.raise_for_status()
-                    result = await response.json()
+            response = await self._transport.request(
+                "POST",
+                path,
+                headers=headers,
+                json=payload,
+            )
+            if response.status_code >= 400:
+                raise ProviderError(
+                    "sarvam", f"Sarvam returned HTTP {response.status_code}"
+                )
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ProviderError(
+                    "sarvam", "Provider returned an invalid JSON object"
+                )
 
             latency = time.time() - start_time
 
-            # Extract content based on model type
             if self.model in ["mayura", "sarvam-translate"]:
-                content = result.get("translated_text", "")
+                content = _response_text(result.get("translated_text"))
             else:
-                content = (
-                    result.get("choices", [{}])[0].get("message", {}).get("content", "")
+                content = _response_text(
+                    result.get("choices", [{}])[0].get("message", {}).get("content")
                 )
-                if not isinstance(content, str) or not content.strip():
-                    raise ProviderError("sarvam", "Provider returned an empty response")
+            if not content.strip():
+                raise ProviderError("sarvam", "Provider returned an empty response")
 
-            # Extract usage info if available
-            usage = {}
-            if "usage" in result:
-                usage = result["usage"]
+            raw_usage = result.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
 
             return LLMResponse(
                 content=content,
@@ -779,12 +1056,18 @@ class AsyncSarvamProvider(AsyncBaseProvider):
                 },
             )
         except Exception as e:
-            latency = time.time() - start_time
-            raise ProviderError("sarvam", safe_error_string(e, self.api_key))
+            failure = classify_provider_error("sarvam", e, self.api_key)
+        raise failure from None
 
-    async def stream(self, prompt: str) -> AsyncIterator[str]:
+    def stream(self, prompt: str) -> AsyncIterator[str]:
         """Sarvam AI currently does not support streaming."""
         raise ProviderError("sarvam", "Streaming not supported by Sarvam AI")
 
     def is_available(self) -> bool:
         return self.api_key is not None
+
+    async def close(self) -> None:
+        await self._transport.close()
+
+
+AsyncCohereProvider = AsyncCoherProvider

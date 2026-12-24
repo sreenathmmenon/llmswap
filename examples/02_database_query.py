@@ -8,18 +8,21 @@ WITHOUT tools: LLM says "I don't have access to your database"
 WITH tools: LLM queries YOUR database and returns actual results
 """
 
-from llmswap import LLMClient, Tool
-import sqlite3
 import os
+import sqlite3
+import tempfile
+
+from llmswap import LLMClient, Tool
 
 
 def setup_demo_database():
     """Create a demo database with sample data."""
-    db_path = "/tmp/demo_store.db"
-
-    # Remove old database if exists
-    if os.path.exists(db_path):
-        os.remove(db_path)
+    # Let the operating system create a private, unique file. This keeps
+    # concurrent example runs isolated and avoids predictable shared paths.
+    with tempfile.NamedTemporaryFile(
+        prefix="llmswap-demo-store-", suffix=".db", delete=False
+    ) as temporary_db:
+        db_path = temporary_db.name
 
     # Create new database
     conn = sqlite3.connect(db_path)
@@ -45,10 +48,7 @@ def setup_demo_database():
         (5, "Eve Davis", "eve@email.com", 31, 5100.00),
     ]
 
-    cursor.executemany(
-        "INSERT INTO customers VALUES (?, ?, ?, ?, ?)",
-        customers
-    )
+    cursor.executemany("INSERT INTO customers VALUES (?, ?, ?, ?, ?)", customers)
 
     conn.commit()
     conn.close()
@@ -64,10 +64,10 @@ def create_database_tool():
         parameters={
             "question": {
                 "type": "string",
-                "description": "Natural language question about customers (e.g., 'top customers', 'total customers', 'customer with most orders')"
+                "description": "Natural language question about customers (e.g., 'top customers', 'total customers', 'customer with most orders')",
             }
         },
-        required=["question"]
+        required=["question"],
     )
 
 
@@ -119,7 +119,9 @@ def query_customer_database(question: str, db_path: str) -> str:
 
         else:
             # Default: return all customers
-            cursor.execute("SELECT name, email, total_orders, lifetime_value FROM customers")
+            cursor.execute(
+                "SELECT name, email, total_orders, lifetime_value FROM customers"
+            )
             results = cursor.fetchall()
             response = "All customers:\n"
             for name, email, orders, value in results:
@@ -134,25 +136,25 @@ def query_customer_database(question: str, db_path: str) -> str:
 
 def demonstrate_without_tools(db_path: str):
     """Show what happens WITHOUT tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITHOUT Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
 
     # Ask about YOUR database
     response = client.chat("Who are my top 5 customers by revenue?")
 
-    print(f"\nUser: Who are my top 5 customers by revenue?")
+    print("\nUser: Who are my top 5 customers by revenue?")
     print(f"\nLLM: {response.content}")
-    print(f"\n❌ Problem: LLM doesn't have access to YOUR database!")
+    print("\n❌ Problem: LLM doesn't have access to YOUR database!")
 
 
 def demonstrate_with_tools(db_path: str):
     """Show what happens WITH tool calling."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("WITH Tool Calling")
-    print("="*60)
+    print("=" * 60)
 
     client = LLMClient(provider="anthropic")
     db_tool = create_database_tool()
@@ -164,7 +166,7 @@ def demonstrate_with_tools(db_path: str):
     response = client.chat(user_query, tools=[db_tool])
 
     # Check if LLM wants to use the tool
-    tool_calls = response.metadata.get('tool_calls', [])
+    tool_calls = response.metadata.get("tool_calls", [])
 
     if not tool_calls:
         print(f"\nLLM: {response.content}")
@@ -176,35 +178,46 @@ def demonstrate_with_tools(db_path: str):
     print(f"[Question: {tool_call.arguments['question']}]")
 
     # Execute YOUR function to query YOUR database
-    db_results = query_customer_database(
-        tool_call.arguments['question'],
-        db_path
-    )
-    print(f"\n[Your Database returned:]")
+    db_results = query_customer_database(tool_call.arguments["question"], db_path)
+    print("\n[Your Database returned:]")
     print(db_results)
 
     # Send result back to LLM for natural language response
     messages = [
         {"role": "user", "content": user_query},
-        {"role": "assistant", "content": [
-            {"type": "tool_use", "id": tool_call.id,
-             "name": tool_call.name, "input": tool_call.arguments}
-        ]},
-        {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tool_call.id, "content": db_results}
-        ]}
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tool_call.id,
+                    "name": tool_call.name,
+                    "input": tool_call.arguments,
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_call.id,
+                    "content": db_results,
+                }
+            ],
+        },
     ]
 
     final_response = client.chat(messages, tools=[db_tool])
     print(f"\nLLM: {final_response.content}")
-    print(f"\n✅ Success: LLM queried YOUR database and analyzed the results!")
+    print("\n✅ Success: LLM queried YOUR database and analyzed the results!")
 
 
 def main():
     """Run the database query example."""
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("Database Query Tool Example")
-    print("="*60)
+    print("=" * 60)
     print("\nThis shows why tool calling is essential:")
     print("- LLM doesn't have access to YOUR data")
     print("- LLM needs YOUR function to query YOUR database")
@@ -223,9 +236,9 @@ def main():
     if os.path.exists(db_path):
         os.remove(db_path)
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("Key Takeaway")
-    print("="*60)
+    print("=" * 60)
     print("\n💡 Tool calling lets LLM work with YOUR data:")
     print("   - Customer databases")
     print("   - Order systems")

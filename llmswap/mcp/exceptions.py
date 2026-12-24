@@ -4,8 +4,8 @@ MCP-specific exceptions
 Production-grade error handling with clear messages and recovery guidance.
 """
 
-from typing import Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 
 
 class MCPError(Exception):
@@ -23,7 +23,7 @@ class MCPError(Exception):
         self.error_code = error_code
         self.details = details or {}
         self.retry_after = retry_after
-        self.timestamp = datetime.utcnow()
+        self.timestamp = datetime.now(timezone.utc)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert exception to dict for logging/monitoring"""
@@ -40,31 +40,21 @@ class MCPError(Exception):
 class MCPConnectionError(MCPError):
     """Connection to MCP server failed"""
 
-    pass
-
 
 class MCPTimeoutError(MCPError):
     """MCP operation timed out"""
-
-    pass
 
 
 class MCPAuthenticationError(MCPError):
     """MCP server authentication failed"""
 
-    pass
-
 
 class MCPTransportError(MCPError):
     """MCP transport layer error"""
 
-    pass
-
 
 class MCPServerError(MCPError):
     """MCP server returned an error"""
-
-    pass
 
 
 class MCPToolExecutionError(MCPError):
@@ -78,7 +68,61 @@ class MCPToolExecutionError(MCPError):
         )
 
 
+class MCPPermissionError(MCPError):
+    """A tool call was not explicitly approved by the application or user."""
+
+    def __init__(self, tool_name: str):
+        super().__init__(
+            message=f"Tool '{tool_name}' requires explicit approval before execution",
+            error_code="TOOL_APPROVAL_REQUIRED",
+            details={"tool_name": tool_name},
+        )
+
+
+class MCPToolDeniedError(MCPPermissionError):
+    """A deterministic execution policy denied a tool call."""
+
+    def __init__(self, tool_name: str, reason_code: str = "policy_denied"):
+        MCPError.__init__(
+            self,
+            message=f"Tool '{tool_name}' was denied by execution policy",
+            error_code="TOOL_POLICY_DENIED",
+            details={"tool_name": tool_name, "reason_code": reason_code},
+        )
+
+
+class MCPToolSchemaError(MCPError):
+    """A tool definition or invocation failed local schema validation."""
+
+    def __init__(self, tool_name: str, reason_code: str = "invalid_arguments"):
+        super().__init__(
+            message=f"Arguments for MCP tool '{tool_name}' failed validation",
+            error_code="TOOL_SCHEMA_INVALID",
+            details={"tool_name": tool_name, "reason_code": reason_code},
+        )
+
+
+class MCPToolResultSchemaError(MCPError):
+    """A structured MCP result did not satisfy the declared output schema."""
+
+    def __init__(self, tool_name: str, reason_code: str = "invalid_result"):
+        super().__init__(
+            message=f"Structured result for MCP tool '{tool_name}' failed validation",
+            error_code="TOOL_RESULT_SCHEMA_INVALID",
+            details={"tool_name": tool_name, "reason_code": reason_code},
+        )
+
+
+class MCPExecutionLimitError(MCPError):
+    """A local execution size, time, call, or round limit was exceeded."""
+
+    def __init__(self, tool_name: str, reason_code: str):
+        super().__init__(
+            message=f"Execution limit reached for MCP tool '{tool_name}'",
+            error_code="TOOL_EXECUTION_LIMIT",
+            details={"tool_name": tool_name, "reason_code": reason_code},
+        )
+
+
 class MCPProtocolError(MCPError):
     """MCP protocol violation"""
-
-    pass

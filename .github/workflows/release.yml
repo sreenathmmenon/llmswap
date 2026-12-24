@@ -1,8 +1,9 @@
 name: Release to PyPI
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       environment:
@@ -12,85 +13,315 @@ on:
         type: choice
         options:
           - testpypi
-          - pypi
 
 permissions:
   contents: read
-  id-token: write  # For PyPI trusted publishing
+
+concurrency:
+  group: llmswap-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # Build the distribution
+  validate:
+    name: Validate Release Candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: "3.11"
+        cache: 'pip'
+
+    - name: Install validation dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[all,dev]"
+        pip install bandit pip-audit ruff
+
+    - name: Run blocking source gates
+      run: |
+        python -m compileall -q llmswap tests examples enterprise_evaluation.py
+        ruff check --select E9,F63,F7,F82,F401,F402,F541,F841,E722,B023,RUF012 llmswap/ tests/ examples/ enterprise_evaluation.py
+        black --check llmswap/ tests/ examples/ enterprise_evaluation.py
+
+    - name: Run tests and coverage gate
+      run: |
+        pytest tests/ -q --cov=llmswap --cov-report=term --cov-fail-under=60
+
+    - name: Run blocking security gates (all extras)
+      run: |
+        pip-audit --local
+        bandit -q -r llmswap/ examples/ enterprise_evaluation.py -ll
+
+  compatibility-matrix:
+    name: Release Matrix - Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ['3.11', '3.12', '3.13']
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: 'pip'
+
+    - name: Install test dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[all,dev]"
+
+    - name: Run full compatibility suite
+      run: pytest tests/ -q --tb=short
+
+  # Build the distribution with SLSA Build Level 3 provenance, SBOM, and SHA256SUMS
   build:
     name: Build Distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [validate, compatibility-matrix]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        fetch-depth: 0
     
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: "3.11"
 
     - name: Verify release tag matches package version
-      if: github.event_name == 'release'
+      if: github.event_name == 'push'
       env:
-        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        RELEASE_TAG: ${{ github.ref_name }}
       run: |
         python - <<'PY'
         import os
-        import tomllib
+        import re
         from pathlib import Path
 
-        version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+        source = Path("llmswap/_version.py").read_text(encoding="utf-8")
+        match = re.search(r'^__version__\s*=\s*"([^"]+)"', source, re.MULTILINE)
+        if not match:
+            raise SystemExit("Could not parse __version__ from llmswap/_version.py")
+        version = match.group(1)
         tag = os.environ["RELEASE_TAG"].removeprefix("v")
         if tag != version:
             raise SystemExit(f"Release tag {tag!r} does not match package version {version!r}")
         print(f"Release tag matches package version: {version}")
         PY
+
+    - name: Verify release tag is on main
+      if: github.event_name == 'push'
+      env:
+        RELEASE_TAG: ${{ github.ref_name }}
+      run: |
+        git fetch --no-tags origin main
+        TAG_COMMIT=$(git rev-list -n 1 "$RELEASE_TAG")
+        git merge-base --is-ancestor "$TAG_COMMIT" origin/main
     
     - name: Install build dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install build twine
+        pip install build check-wheel-contents twine
     
     - name: Build package
       run: |
+        rm -rf dist
         python -m build
     
     - name: Check distribution
       run: |
         twine check dist/*
+        check-wheel-contents dist/*.whl
+        python - <<'PY'
+        from pathlib import Path
+        from tarfile import open as open_tar
+        from zipfile import ZipFile
+
+        wheels = list(Path("dist").glob("*.whl"))
+        sdists = list(Path("dist").glob("*.tar.gz"))
+        if len(wheels) != 1:
+            raise SystemExit(f"Expected one wheel, found {len(wheels)}")
+        if len(sdists) != 1:
+            raise SystemExit(f"Expected one sdist, found {len(sdists)}")
+        with ZipFile(wheels[0]) as archive:
+            names = set(archive.namelist())
+        required = {
+            "llmswap/environment.py",
+            "llmswap/py.typed",
+            "llmswap/web/templates/index.html",
+        }
+        missing = sorted(required - names)
+        if missing:
+            raise SystemExit(f"Wheel is missing required files: {missing}")
+
+        with open_tar(sdists[0], "r:gz") as archive:
+            members = archive.getmembers()
+            sdist_names = {member.name for member in members}
+            if not any(name.endswith("/llmswap/environment.py") for name in sdist_names):
+                raise SystemExit("Sdist is missing llmswap/environment.py")
+            if not any(name.endswith("/llmswap/py.typed") for name in sdist_names):
+                raise SystemExit("Sdist is missing llmswap/py.typed")
+            for member in members:
+                if "/examples/" not in member.name or not member.name.endswith(".py"):
+                    continue
+                extracted = archive.extractfile(member)
+                source = extracted.read().decode("utf-8") if extracted else ""
+                for forbidden in ("load_dotenv", "eval("):
+                    if forbidden in source:
+                        raise SystemExit(
+                            f"Sdist example {member.name} contains {forbidden!r}"
+                        )
+        PY
+
+    - name: Smoke test installed wheel
+      run: |
+        SMOKE_DIR="$RUNNER_TEMP/llmswap-wheel-smoke"
+        python -m venv "$SMOKE_DIR"
+        "$SMOKE_DIR/bin/python" -m pip install --upgrade pip
+        "$SMOKE_DIR/bin/python" -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+        cd "$RUNNER_TEMP"
+        "$SMOKE_DIR/bin/python" -c "import llmswap; print(llmswap.__version__); print(llmswap.__file__)"
+        "$SMOKE_DIR/bin/llmswap" --version
+        "$SMOKE_DIR/bin/llmswap-mcp" --help
+        "$SMOKE_DIR/bin/python" -m llmswap --version
+
+    - name: Smoke test installed source distribution
+      run: |
+        SMOKE_DIR="$RUNNER_TEMP/llmswap-sdist-smoke"
+        python -m venv "$SMOKE_DIR"
+        "$SMOKE_DIR/bin/python" -m pip install --upgrade pip
+        "$SMOKE_DIR/bin/python" -m pip install "$GITHUB_WORKSPACE"/dist/*.tar.gz
+        cd "$RUNNER_TEMP"
+        "$SMOKE_DIR/bin/python" -c "import llmswap; print(llmswap.__version__); print(llmswap.__file__)"
+        "$SMOKE_DIR/bin/llmswap" --version
+        "$SMOKE_DIR/bin/llmswap-mcp" --help
+        "$SMOKE_DIR/bin/python" -m llmswap --version
     
+    - name: Generate CycloneDX SBOM and SHA256SUMS
+      run: |
+        pip install cyclonedx-bom
+        cyclonedx-py environment --of JSON -o dist/sbom.cdx.json
+        (cd dist && sha256sum *.whl *.tar.gz sbom.cdx.json > SHA256SUMS)
+        cat dist/SHA256SUMS
+
+    - name: Attest SLSA Build Level 3 provenance
+      uses: actions/attest-build-provenance@1c608d11d69870c2092266b3f9a6f3abbf17002c # v2
+      with:
+        subject-path: |
+          dist/*.whl
+          dist/*.tar.gz
+          dist/sbom.cdx.json
+          dist/SHA256SUMS
+
     - name: List distribution files
       run: |
         ls -lh dist/
     
     - name: Upload distribution
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
       with:
         name: release-distributions
         path: dist/
+
+  artifact-smoke:
+    name: Installed ${{ matrix.artifact }} - Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ['3.11', '3.12', '3.13']
+        artifact: [wheel]
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+            artifact: sdist
+          - os: ubuntu-latest
+            python-version: '3.13'
+            artifact: sdist
+
+    steps:
+    - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      with:
+        name: release-distributions
+        path: dist/
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install the selected built artifact
+      env:
+        ARTIFACT_KIND: ${{ matrix.artifact }}
+      run: |
+        python - <<'PY'
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        pattern = "*.whl" if os.environ["ARTIFACT_KIND"] == "wheel" else "*.tar.gz"
+        artifacts = list(Path("dist").glob(pattern))
+        if len(artifacts) != 1:
+            raise SystemExit(f"Expected one {pattern} artifact, found {artifacts}")
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "--upgrade", str(artifacts[0])]
+        )
+        PY
+
+    - name: Smoke test installed package outside the source tree
+      run: |
+        cd "${{ runner.temp }}"
+        python -m pip check
+        python -c "import llmswap; print(llmswap.__version__); print(llmswap.__file__)"
+        python -m llmswap --version
+        llmswap --version
+        llmswap-mcp --help
 
   # Publish to TestPyPI
   publish-testpypi:
     name: Publish to TestPyPI
     runs-on: ubuntu-latest
-    needs: build
+    timeout-minutes: 15
+    needs: artifact-smoke
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'testpypi'
     environment:
       name: testpypi
       url: https://test.pypi.org/p/llmswap
+    permissions:
+      id-token: write
     
     steps:
     - name: Download distribution
-      uses: actions/download-artifact@v6
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
       with:
         name: release-distributions
         path: dist/
     
     - name: Publish to TestPyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
+      uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
       with:
         repository-url: https://test.pypi.org/legacy/
         skip-existing: true
@@ -100,21 +331,24 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: build
-    if: github.event_name == 'release' || github.event.inputs.environment == 'pypi'
+    timeout-minutes: 15
+    needs: artifact-smoke
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment:
       name: pypi
       url: https://pypi.org/p/llmswap
+    permissions:
+      id-token: write
     
     steps:
     - name: Download distribution
-      uses: actions/download-artifact@v6
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
       with:
         name: release-distributions
         path: dist/
     
     - name: Publish to PyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
+      uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
       with:
         verbose: true
     
@@ -129,21 +363,23 @@ jobs:
   github-release:
     name: Upload to GitHub Release
     runs-on: ubuntu-latest
-    needs: build
-    if: github.event_name == 'release'
+    timeout-minutes: 10
+    needs: publish-pypi
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
     
     - name: Download distribution
-      uses: actions/download-artifact@v6
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
       with:
         name: release-distributions
         path: dist/
     
     - name: Upload release assets
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
       with:
         files: dist/*
+        generate_release_notes: true

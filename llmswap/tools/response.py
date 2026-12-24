@@ -5,8 +5,10 @@ This module provides universal response objects for tool calls,
 extracting and normalizing tool call data from different providers.
 """
 
-from typing import Dict, List, Any, Optional
 from dataclasses import dataclass
+from typing import Any, Dict, List, Mapping, Optional
+
+MAX_RAW_TOOL_ARGUMENT_BYTES = 64 * 1024
 
 
 @dataclass
@@ -28,11 +30,12 @@ class ToolCall:
     arguments: Dict[str, Any]
 
     def __repr__(self) -> str:
-        """String representation."""
-        args_preview = str(self.arguments)[:50]
-        if len(str(self.arguments)) > 50:
-            args_preview += "..."
-        return f"ToolCall(id='{self.id}', name='{self.name}', args={args_preview})"
+        """Metadata-only representation that cannot disclose argument values."""
+
+        return (
+            f"ToolCall(id={self.id!r}, name={self.name!r}, "
+            f"argument_count={len(self.arguments)})"
+        )
 
 
 class EnhancedResponse:
@@ -113,7 +116,7 @@ def extract_anthropic_tool_calls(response: Any) -> List[ToolCall]:
     Returns:
         List of ToolCall objects
     """
-    tool_calls = []
+    tool_calls: List[ToolCall] = []
 
     if not hasattr(response, "content"):
         return tool_calls
@@ -139,7 +142,7 @@ def extract_openai_tool_calls(response: Any) -> List[ToolCall]:
     Returns:
         List of ToolCall objects
     """
-    tool_calls = []
+    tool_calls: List[ToolCall] = []
 
     if not hasattr(response, "choices") or not response.choices:
         return tool_calls
@@ -151,12 +154,27 @@ def extract_openai_tool_calls(response: Any) -> List[ToolCall]:
 
         for tc in message.tool_calls:
             # OpenAI returns arguments as JSON string
-            args = (
-                json.loads(tc.function.arguments)
-                if isinstance(tc.function.arguments, str)
-                else tc.function.arguments
+            raw_arguments = tc.function.arguments
+            if isinstance(raw_arguments, str):
+                try:
+                    if len(raw_arguments.encode("utf-8")) > MAX_RAW_TOOL_ARGUMENT_BYTES:
+                        raise ValueError("tool arguments exceeded the local size limit")
+
+                    def reject_constant(_value):
+                        raise ValueError("tool arguments contained a non-finite number")
+
+                    args = json.loads(raw_arguments, parse_constant=reject_constant)
+                except (json.JSONDecodeError, RecursionError, UnicodeError) as error:
+                    raise ValueError(
+                        f"tool arguments were invalid JSON ({type(error).__name__})"
+                    ) from None
+            else:
+                args = raw_arguments
+            if not isinstance(args, Mapping):
+                raise ValueError("tool arguments must decode to an object")
+            tool_calls.append(
+                ToolCall(id=tc.id, name=tc.function.name, arguments=dict(args))
             )
-            tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
 
     return tool_calls
 
@@ -173,7 +191,7 @@ def extract_gemini_tool_calls(response: Any) -> List[ToolCall]:
     Returns:
         List of ToolCall objects
     """
-    tool_calls = []
+    tool_calls: List[ToolCall] = []
 
     if not hasattr(response, "candidates") or not response.candidates:
         return tool_calls
@@ -194,7 +212,7 @@ def extract_gemini_tool_calls(response: Any) -> List[ToolCall]:
                         try:
                             for key, value in func_call.args.items():
                                 args[key] = value
-                        except:
+                        except Exception:
                             # If iteration fails, just use empty args
                             pass
 

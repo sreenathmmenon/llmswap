@@ -1,11 +1,9 @@
 """Generate one cross-checked answer from independent LLM responses."""
 
 import argparse
-from pathlib import Path
-
-from dotenv import load_dotenv
 
 from llmswap import LLMClient
+from llmswap.environment import load_customer_env
 
 
 def main() -> None:
@@ -25,22 +23,21 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    load_dotenv(Path.cwd() / ".env", override=False)
-    load_dotenv(Path.home() / ".env", override=False)
+    load_customer_env()
 
-    client = LLMClient(
+    with LLMClient(
         provider=args.provider,
         model=args.model,
         fallback=False,
         cache_enabled=False,
         workspace_enabled=False,
-    )
-    result = client.best_answer(
-        " ".join(args.question),
-        models=args.models,
-        candidate_count=3,
-        allow_cross_provider_sharing=args.allow_cross_provider_sharing,
-    )
+    ) as client:
+        result = client.best_answer(
+            " ".join(args.question),
+            models=args.models,
+            candidate_count=3,
+            allow_cross_provider_sharing=args.allow_cross_provider_sharing,
+        )
 
     print(result.best_answer)
     print(f"\nAgreement: {result.agreement_level}")

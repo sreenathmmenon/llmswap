@@ -21,14 +21,11 @@ Usage:
 """
 
 import sys
+
 from llmswap import LLMClient
 
-# Multi-provider setup
-CLAUDE = LLMClient(provider="anthropic")
-GEMINI = LLMClient(provider="gemini")
 
-
-def classify_ticket(ticket_text: str) -> dict:
+def classify_ticket(ticket_text: str, client: LLMClient) -> dict:
     """Quick classification with cheap provider."""
 
     prompt = f"""Classify support ticket:
@@ -45,26 +42,38 @@ sentiment: Y
 category: Z
 churn_risk: YES/NO"""
 
-    response = GEMINI.query(prompt)
+    response = client.query(prompt)
 
     # Parse (simplified)
     lines = response.content.lower()
     return {
-        "urgency": "high" if "high" in lines else "medium" if "medium" in lines else "low",
-        "sentiment": "angry" if "angry" in lines else "frustrated" if "frustrated" in lines else "neutral",
+        "urgency": (
+            "high" if "high" in lines else "medium" if "medium" in lines else "low"
+        ),
+        "sentiment": (
+            "angry"
+            if "angry" in lines
+            else "frustrated" if "frustrated" in lines else "neutral"
+        ),
         "churn_risk": "yes" in lines and "churn" in lines,
         "classification": response.content,
-        "cost": 0.0001
+        "cost": 0.0001,
     }
 
 
-def generate_response(ticket_text: str, classification: dict) -> dict:
+def generate_response(
+    ticket_text: str,
+    classification: dict,
+    *,
+    premium_client: LLMClient,
+    standard_client: LLMClient,
+) -> dict:
     """Smart routing based on urgency and sentiment."""
 
     # Route to premium provider for high-value/high-risk tickets
-    use_premium = classification['urgency'] == 'high' or classification['churn_risk']
+    use_premium = classification["urgency"] == "high" or classification["churn_risk"]
 
-    provider = CLAUDE if use_premium else GEMINI
+    provider = premium_client if use_premium else standard_client
     provider_name = "Claude" if use_premium else "Gemini"
 
     prompt = f"""Generate empathetic support response:
@@ -88,7 +97,7 @@ Keep response under 100 words."""
     return {
         "response": response.content,
         "provider": provider_name,
-        "cost": 0.02 if use_premium else 0.0001
+        "cost": 0.02 if use_premium else 0.0001,
     }
 
 
@@ -96,36 +105,45 @@ def triage_ticket(ticket_text: str):
     """Complete triage workflow."""
 
     print(f"\n{'='*70}")
-    print(f"🎫 SUPPORT TICKET ANALYSIS")
+    print("🎫 SUPPORT TICKET ANALYSIS")
     print(f"{'='*70}\n")
 
     print(f"Ticket: {ticket_text[:100]}...\n")
 
-    # Step 1: Classify (always Gemini)
-    print("⚡ Classifying (Gemini)...")
-    classification = classify_ticket(ticket_text)
-    print(f"✅ Classification: {classification['classification']}\n")
+    with (
+        LLMClient(provider="gemini", fallback=False, workspace_enabled=False) as gemini,
+        LLMClient(
+            provider="anthropic", fallback=False, workspace_enabled=False
+        ) as claude,
+    ):
+        print("⚡ Classifying (Gemini)...")
+        classification = classify_ticket(ticket_text, gemini)
+        print(f"✅ Classification: {classification['classification']}\n")
 
-    # Step 2: Generate response (smart routing)
-    print(f"🤖 Generating response...")
-    result = generate_response(ticket_text, classification)
-    print(f"✅ Provider: {result['provider']}")
-    print(f"\n📝 Suggested Response:\n{result['response']}\n")
+        print("🤖 Generating response...")
+        result = generate_response(
+            ticket_text,
+            classification,
+            premium_client=claude,
+            standard_client=gemini,
+        )
+        print(f"✅ Provider: {result['provider']}")
+        print(f"\n📝 Suggested Response:\n{result['response']}\n")
 
     # Cost analysis
-    total_cost = classification['cost'] + result['cost']
+    total_cost = classification["cost"] + result["cost"]
     always_premium_cost = 0.02
 
     print(f"{'='*70}")
-    print(f"💰 Cost Analysis:")
+    print("💰 Cost Analysis:")
     print(f"   Classification (Gemini): ${classification['cost']:.4f}")
     print(f"   Response ({result['provider']}): ${result['cost']:.4f}")
     print(f"   Total: ${total_cost:.4f}")
     print(f"   vs Always Premium: ${always_premium_cost:.4f}")
     print(f"   Savings: ${always_premium_cost - total_cost:.4f}")
 
-    if classification['churn_risk']:
-        print(f"\n⚠️  CHURN RISK DETECTED - Escalate to senior support")
+    if classification["churn_risk"]:
+        print("\n⚠️  CHURN RISK DETECTED - Escalate to senior support")
 
     print(f"{'='*70}\n")
 

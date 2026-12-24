@@ -5,19 +5,70 @@ Provides git-like configuration commands and user preference management.
 """
 
 import os
-import shutil
-import yaml
-import json
+import re
+import tempfile
+from copy import deepcopy
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional
+
+import yaml
+
 from .exceptions import ConfigurationError
-from .provider_registry import DEFAULT_PROVIDER_MODELS, get_provider_names
+from .private_storage import atomic_write_text, ensure_private_dir
+from .provider_platform.definitions import Deployment, RoutingOwner, TrustMode
+from .provider_registry import (
+    DEFAULT_PROVIDER_MODELS,
+    PROVIDER_SPECS,
+    get_provider_names,
+)
+
+
+def _atomic_export_text(path: str, content: str) -> None:
+    """Atomically export a private file without chmod'ing an existing parent."""
+
+    destination = Path(path).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_name, destination)
+        try:
+            os.chmod(destination, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise
 
 
 class LLMSwapConfig:
     """Configuration manager for llmswap settings."""
 
-    CONFIG_VERSION = 2
+    CONFIG_VERSION = 4
+
+    _CREDENTIAL_ENV_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    _FORBIDDEN_DEPLOYMENT_SECRET_NAMES = frozenset(
+        {
+            "apikey",
+            "apikeyvalue",
+            "accesstoken",
+            "authorization",
+            "clientsecret",
+            "credential",
+            "credentials",
+            "password",
+            "secret",
+            "token",
+        }
+    )
 
     def __init__(self, config_path: Optional[str] = None):
         """Initialize configuration manager.
@@ -27,7 +78,7 @@ class LLMSwapConfig:
         """
         self.config_path = config_path or self._get_default_config_path()
         self.config_dir = Path(self.config_path).parent
-        self._config_data = {}
+        self._config_data: Dict[str, Any] = {}
         self._load_config()
 
     def _get_default_config_path(self) -> str:
@@ -37,7 +88,7 @@ class LLMSwapConfig:
 
     def _ensure_config_dir(self):
         """Ensure configuration directory exists."""
-        self.config_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.config_dir)
 
         # Set secure permissions (user read/write only)
         try:
@@ -56,11 +107,22 @@ class LLMSwapConfig:
                 ],
                 "models": dict(DEFAULT_PROVIDER_MODELS),
             },
+            # Built-in deployment aliases deliberately match existing provider
+            # names so current ``provider:model`` targets remain valid. Fixed
+            # vendor URLs stay in provider definitions rather than becoming
+            # user-overridable configuration.
+            "deployments": self._get_default_deployments(),
+            # Catalog and endpoint discovery are opt-in. Merely loading config
+            # must never make a network request.
+            "catalog": {
+                "discovery_enabled": False,
+                "remote_enabled": False,
+            },
             "output": {
                 "default_dir": "~/Documents/llmswap-generated",
                 "auto_save": True,
                 "file_naming": "timestamp",
-                "permissions": "644",
+                "permissions": "600",
                 "formats": {"code": ".md", "docs": ".md", "scripts": ".sh"},
             },
             "chat": {
@@ -85,7 +147,12 @@ class LLMSwapConfig:
             "security": {
                 "api_key_validation": True,
                 "secure_storage": True,
-                "privacy_mode": False,
+                "data_policy": "balanced",
+                "mcp": {
+                    "approve_tools": True,
+                    "inherit_environment": False,
+                    "allow_private_network": False,
+                },
                 "logging": {
                     "level": "INFO",
                     "file": "~/.llmswap/logs/llmswap.log",
@@ -112,6 +179,21 @@ class LLMSwapConfig:
             },
         }
 
+    def _get_default_deployments(self) -> Dict[str, Dict[str, Any]]:
+        """Return safe built-in deployment records for compatibility aliases."""
+        deployments = {}
+        for name in get_provider_names():
+            spec = PROVIDER_SPECS[name]
+            deployment = Deployment(
+                alias=name,
+                provider_id=name,
+                credential_ref=f"env:{spec.env_key}" if spec.env_key else None,
+                trust_mode=(TrustMode.LOOPBACK if spec.is_local else TrustMode.PUBLIC),
+                routing_owner=RoutingOwner.LLMSWAP,
+            )
+            deployments[name] = deployment.to_config_dict()
+        return deployments
+
     def _load_config(self):
         """Load configuration from file, creating with defaults if not exists."""
         migrated = False
@@ -131,11 +213,12 @@ class LLMSwapConfig:
 
         # Always merge with defaults to handle new settings
         self._config_data = self._merge_with_defaults(self._config_data)
+        self._validate_deployment_credentials(self._config_data)
         if migrated:
             self._save_config()
 
     def _migrate_config(self, config: Dict[str, Any]):
-        """Upgrade known package defaults without rewriting custom model choices."""
+        """Upgrade old configuration schemas without losing user choices."""
         try:
             version = int(config.get("config_version", 0))
         except (TypeError, ValueError):
@@ -144,6 +227,34 @@ class LLMSwapConfig:
         if version >= self.CONFIG_VERSION:
             return config, False
 
+        if version < 3:
+            self._migrate_legacy_to_v3(config)
+
+        # Schema v4 introduces deployments and catalog policy without moving or
+        # deleting the provider section. This keeps provider.default,
+        # provider.fallback_order, and every explicit model choice byte-for-byte
+        # equivalent as YAML scalar/list values.
+        deployments = config.setdefault("deployments", {})
+        for alias, deployment in self._get_default_deployments().items():
+            deployments.setdefault(alias, deployment)
+
+        catalog = config.setdefault("catalog", {})
+        catalog.setdefault("discovery_enabled", False)
+        catalog.setdefault("remote_enabled", False)
+
+        config["config_version"] = self.CONFIG_VERSION
+
+        # Preserve the exact pre-migration file once for recovery using atomic private write.
+        if os.path.exists(self.config_path):
+            backup_path = f"{self.config_path}.pre-v{self.CONFIG_VERSION}.bak"
+            if not os.path.lexists(backup_path):
+                with open(self.config_path, "r", encoding="utf-8") as original_file:
+                    atomic_write_text(backup_path, original_file.read(), mode=0o600)
+
+        return config, True
+
+    def _migrate_legacy_to_v3(self, config: Dict[str, Any]):
+        """Apply the historical v3 migration before adding v4 sections."""
         # These values were shipped as LLMSwap defaults and are now retired,
         # withdrawn, or superseded. Unknown values are user choices and remain.
         legacy_models = {
@@ -152,13 +263,25 @@ class LLMSwapConfig:
                 "claude-sonnet-4-20250514",
                 "claude-opus-4-20250514",
                 "claude-3-7-sonnet-20250219",
+                "claude-sonnet-5",
             },
-            "openai": {"gpt-4o-mini", "gpt-5.2"},
+            "openai": {
+                "gpt-4o",
+                "gpt-4o-mini",
+                "gpt-4.1",
+                "gpt-4.1-mini",
+                "gpt-5",
+                "gpt-5-mini",
+                "gpt-5.2",
+                "o3",
+                "o3-pro",
+            },
             "gemini": {
                 "gemini-2.0-flash-exp",
                 "gemini-2.5-flash",
                 "gemini-2.5-pro",
                 "gemini-3-pro-preview",
+                "gemini-4-argon",
             },
             "cohere": {"command-r", "command-r-08-2024"},
             "watsonx": {
@@ -186,15 +309,97 @@ class LLMSwapConfig:
             if provider not in fallback_order:
                 fallback_order.append(provider)
 
-        config["config_version"] = self.CONFIG_VERSION
+        # Generated LLM output and workspace content can contain confidential
+        # data. Tighten the old package default while preserving explicit custom
+        # permission choices.
+        output_config = config.setdefault("output", {})
+        if output_config.get("permissions") in {None, "644"}:
+            output_config["permissions"] = "600"
 
-        # Preserve the exact pre-migration file once for recovery.
-        if os.path.exists(self.config_path):
-            backup_path = f"{self.config_path}.pre-v{self.CONFIG_VERSION}.bak"
-            if not os.path.exists(backup_path):
-                shutil.copy2(self.config_path, backup_path)
+        security_config = config.setdefault("security", {})
+        security_config.setdefault("data_policy", "balanced")
+        mcp_config = security_config.setdefault("mcp", {})
+        mcp_config.setdefault("approve_tools", True)
+        mcp_config.setdefault("inherit_environment", False)
+        mcp_config.setdefault("allow_private_network", False)
 
-        return config, True
+    _SAFE_CONFIG_META_KEYS = frozenset(
+        {
+            "credential_env",
+            "credential_ref",
+            "api_key_validation",
+            "show_token_count",
+        }
+    )
+
+    def _validate_deployment_credentials(self, config: Dict[str, Any]):
+        """Reject serialized secrets anywhere in config.yaml and invalid deployments."""
+        from .security import _CREDENTIAL_CATEGORIES, find_sensitive_data
+
+        def reject_any_tree_secret(value: Any, path: tuple[str, ...] = ()) -> None:
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    key_str = str(key)
+                    normalized_key = re.sub(r"[^a-z0-9]", "", key_str.lower())
+                    if key_str not in self._SAFE_CONFIG_META_KEYS and (
+                        normalized_key in self._FORBIDDEN_DEPLOYMENT_SECRET_NAMES
+                        or any(
+                            marker in normalized_key
+                            for marker in (
+                                "apikey",
+                                "password",
+                                "secret",
+                                "token",
+                                "authorization",
+                            )
+                        )
+                    ):
+                        location = ".".join((*path, key_str))
+                        raise ConfigurationError(
+                            f"config key {location!r} cannot store serialized credentials; "
+                            "use credential_env or keyring credential_ref"
+                        )
+                    reject_any_tree_secret(nested, (*path, key_str))
+            elif isinstance(value, list):
+                for index, nested in enumerate(value):
+                    reject_any_tree_secret(nested, (*path, str(index)))
+            elif isinstance(value, str) and value.strip():
+                findings = find_sensitive_data(value)
+                cred_cats = {
+                    f.category for f in findings if f.category in _CREDENTIAL_CATEGORIES
+                }
+                if cred_cats:
+                    location = ".".join(path) or "<root>"
+                    raise ConfigurationError(
+                        f"config value at {location!r} appears to contain a serialized secret "
+                        f"({', '.join(sorted(cred_cats))}); use environment variables or keyring"
+                    )
+
+        reject_any_tree_secret(config)
+
+        deployments = config.get("deployments", {})
+        if not isinstance(deployments, dict):
+            raise ConfigurationError("deployments must be a mapping")
+
+        for alias, deployment in deployments.items():
+            if not isinstance(deployment, dict):
+                raise ConfigurationError(f"deployment {alias!r} must be a mapping")
+
+            credential_env = deployment.get("credential_env")
+            if credential_env is not None and (
+                not isinstance(credential_env, str)
+                or not self._CREDENTIAL_ENV_PATTERN.fullmatch(credential_env)
+            ):
+                raise ConfigurationError(
+                    f"deployment {alias!r} credential_env must be an environment "
+                    "variable name"
+                )
+            try:
+                Deployment.from_config(str(alias), deployment)
+            except (TypeError, ValueError) as error:
+                raise ConfigurationError(
+                    f"deployment {alias!r} is invalid: {error}"
+                ) from error
 
     def _merge_with_defaults(self, user_config: Dict[str, Any]) -> Dict[str, Any]:
         """Merge user configuration with defaults."""
@@ -213,21 +418,58 @@ class LLMSwapConfig:
                     result[key] = value
             return result
 
-        return deep_merge(defaults, user_config)
+        merged = deep_merge(defaults, user_config)
+
+        # Deployment records are atomic user-owned records. Add absent built-in
+        # aliases, but never fill fields inside an explicitly configured alias
+        # from a same-named built-in deployment.
+        user_deployments = user_config.get("deployments")
+        if isinstance(user_deployments, dict):
+            deployments = self._get_default_deployments()
+            deployments.update(deepcopy(user_deployments))
+            merged["deployments"] = deployments
+
+        return merged
+
+    def _merge_user_config(
+        self, current: Dict[str, Any], imported: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Merge an imported fragment over current user configuration.
+
+        Deployment records are atomic: importing one alias replaces that alias
+        but does not erase unrelated deployments or inherit stale fields.
+        """
+
+        result = deepcopy(current)
+        for key, value in imported.items():
+            if key == "deployments" and isinstance(value, dict):
+                deployments = result.get("deployments")
+                if not isinstance(deployments, dict):
+                    deployments = {}
+                else:
+                    deployments = deepcopy(deployments)
+                deployments.update(deepcopy(value))
+                result[key] = deployments
+            elif (
+                key in result
+                and isinstance(result[key], dict)
+                and isinstance(value, dict)
+            ):
+                result[key] = self._merge_user_config(result[key], value)
+            else:
+                result[key] = deepcopy(value)
+        return result
 
     def _save_config(self):
         """Save configuration to file."""
         self._ensure_config_dir()
 
         try:
-            with open(self.config_path, "w") as f:
-                yaml.dump(self._config_data, f, default_flow_style=False, indent=2)
-
-            # Set secure permissions
-            try:
-                os.chmod(self.config_path, 0o600)
-            except OSError:
-                pass  # Windows doesn't support chmod
+            self._validate_deployment_credentials(self._config_data)
+            content = yaml.safe_dump(
+                self._config_data, default_flow_style=False, indent=2, sort_keys=False
+            )
+            atomic_write_text(self.config_path, content)
 
         except Exception as e:
             raise ConfigurationError(f"Failed to save config: {e}")
@@ -248,9 +490,9 @@ class LLMSwapConfig:
         try:
             for k in keys:
                 value = value[k]
-            return value
+            return deepcopy(value)
         except (KeyError, TypeError):
-            return default
+            return deepcopy(default)
 
     def set(self, key: str, value: Any):
         """Set configuration value by dot-notation key.
@@ -260,7 +502,8 @@ class LLMSwapConfig:
             value: Value to set
         """
         keys = key.split(".")
-        config = self._config_data
+        candidate = deepcopy(self._config_data)
+        config = candidate
 
         # Navigate to parent of target key
         for k in keys[:-1]:
@@ -270,6 +513,8 @@ class LLMSwapConfig:
 
         # Set the value
         config[keys[-1]] = value
+        self._validate_deployment_credentials(candidate)
+        self._config_data = candidate
         self._save_config()
 
     def unset(self, key: str):
@@ -279,7 +524,8 @@ class LLMSwapConfig:
             key: Configuration key to remove
         """
         keys = key.split(".")
-        config = self._config_data
+        candidate = deepcopy(self._config_data)
+        config = candidate
 
         try:
             # Navigate to parent of target key
@@ -289,6 +535,8 @@ class LLMSwapConfig:
             # Remove the key
             if keys[-1] in config:
                 del config[keys[-1]]
+                self._validate_deployment_credentials(candidate)
+                self._config_data = candidate
                 self._save_config()
         except (KeyError, TypeError):
             pass  # Key doesn't exist, no need to remove
@@ -326,8 +574,11 @@ class LLMSwapConfig:
             file_path: Path to export file
         """
         try:
-            with open(file_path, "w") as f:
-                yaml.dump(self._config_data, f, default_flow_style=False, indent=2)
+            self._validate_deployment_credentials(self._config_data)
+            content = yaml.safe_dump(
+                self._config_data, default_flow_style=False, indent=2, sort_keys=False
+            )
+            _atomic_export_text(file_path, content)
         except Exception as e:
             raise ConfigurationError(f"Failed to export config: {e}")
 
@@ -343,12 +594,17 @@ class LLMSwapConfig:
                 imported_config = yaml.safe_load(f) or {}
 
             if merge:
-                self._config_data = self._merge_with_defaults(imported_config)
+                if not isinstance(imported_config, dict):
+                    raise ConfigurationError("imported config must be a mapping")
+                candidate = self._merge_user_config(self._config_data, imported_config)
             else:
-                self._config_data = imported_config
+                candidate = imported_config
 
-            # Ensure defaults are applied
-            self._config_data = self._merge_with_defaults(self._config_data)
+            # Ensure defaults are applied and validate before replacing the
+            # currently usable in-memory configuration.
+            candidate = self._merge_with_defaults(candidate)
+            self._validate_deployment_credentials(candidate)
+            self._config_data = candidate
             self._save_config()
 
         except Exception as e:
@@ -422,7 +678,7 @@ class LLMSwapConfig:
 
     def list_all(self) -> Dict[str, Any]:
         """Get complete configuration."""
-        return self._config_data.copy()
+        return deepcopy(self._config_data)
 
 
 # Global config instance

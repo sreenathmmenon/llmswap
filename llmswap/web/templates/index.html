@@ -1,658 +1,324 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LLMSwap Arena</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
-    <style>
-        :root {
-            --ink: #151713;
-            --muted: #62685d;
-            --line: #dfe3d8;
-            --paper: #fbfaf6;
-            --panel: #ffffff;
-            --accent: #0d766e;
-            --accent-dark: #0a5f59;
-            --gold: #b66b18;
-            --blue: #315f9d;
-        }
-        body {
-            background:
-                linear-gradient(180deg, rgba(251,250,246,0.95), rgba(244,247,242,0.95)),
-                radial-gradient(circle at top left, rgba(13,118,110,0.12), transparent 34%),
-                radial-gradient(circle at 80% 8%, rgba(182,107,24,0.10), transparent 24%);
-            color: var(--ink);
-            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-            font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-            -webkit-font-smoothing: antialiased;
-            text-rendering: optimizeLegibility;
-        }
-        .app-shell { min-height: 100vh; display: grid; grid-template-columns: 360px minmax(0, 1fr); }
-        .left-rail { border-right: 1px solid var(--line); background: rgba(255,255,255,0.82); backdrop-filter: blur(18px); }
-        .surface { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
-        .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-        .work-grid { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start; }
-        .icon-btn { width: 38px; height: 38px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--muted); }
-        .icon-btn:hover, .icon-btn.active { color: var(--accent); border-color: rgba(13,118,110,0.45); background: #f2fbf8; }
-        .provider-pill { border: 1px solid var(--line); border-radius: 999px; padding: 7px 11px; font-size: 12px; color: var(--muted); background: #fff; white-space: nowrap; }
-        .provider-pill.active { color: #fff; background: var(--accent); border-color: var(--accent); }
-        .model-row { display: block; border: 1px solid var(--line); border-radius: 8px; padding: 10px; cursor: pointer; background: #fff; transition: border-color 0.15s, transform 0.15s, background 0.15s; }
-        .model-row:hover { transform: translateY(-1px); border-color: rgba(13,118,110,0.42); }
-        .model-row.selected { background: #eef8f5; border-color: var(--accent); }
-        .model-check { width: 18px; height: 18px; accent-color: var(--accent); flex: 0 0 auto; }
-        .summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-        .metric { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 11px; min-height: 74px; min-width: 0; }
-        .metric-wide { grid-column: 1 / -1; min-height: 60px; }
-        .metric-value { font-size: clamp(18px, 2vw, 23px); line-height: 1.15; overflow-wrap: anywhere; }
-        .result-card { border: 1px solid var(--line); border-radius: 8px; background: #fff; overflow: hidden; }
-        .result-card.winner { border-color: rgba(182,107,24,0.75); box-shadow: 0 14px 34px rgba(182,107,24,0.12); }
-        .rank-badge { width: 34px; height: 34px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; background: #eef8f5; color: var(--accent); }
-        .winner .rank-badge { background: #fff1d8; color: var(--gold); }
-        .markdown-content { font-size: 14px; line-height: 1.65; }
-        .markdown-content h1, .markdown-content h2, .markdown-content h3 { font-weight: 800; margin: 1rem 0 0.5rem; }
-        .markdown-content p, .markdown-content ul, .markdown-content ol { margin-bottom: 0.9rem; }
-        .markdown-content ul, .markdown-content ol { padding-left: 1.25rem; }
-        .markdown-content code { background: #f0f2ec; border-radius: 5px; padding: 2px 5px; font-size: 0.92em; }
-        .markdown-content pre { background: #101512; color: #edf4ee; border-radius: 8px; padding: 14px; overflow-x: auto; margin: 12px 0; position: relative; }
-        .markdown-content pre code { background: transparent; padding: 0; color: inherit; }
-        .toast { position: fixed; right: 20px; bottom: 20px; background: #15221e; color: white; padding: 11px 14px; border-radius: 8px; box-shadow: 0 12px 30px rgba(0,0,0,0.22); z-index: 50; }
-        .spinner { width: 18px; height: 18px; border: 2px solid #cad4ca; border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
-        @keyframes spin { to { transform: rotate(360deg); } }
-        @media (max-width: 980px) {
-            .app-shell { grid-template-columns: 1fr; }
-            .work-grid { grid-template-columns: 1fr; }
-            .left-rail { order: 2; position: relative; border-right: 0; border-top: 1px solid var(--line); }
-            main { order: 1; }
-            .catalog-body { display: none; }
-            .left-rail.catalog-open .catalog-body { display: block; }
-            .mobile-catalog-toggle { display: inline-flex; }
-        }
-        @media (min-width: 981px) {
-            .mobile-catalog-toggle { display: none; }
-        }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLMSwap Arena</title>
+  <style nonce="{{ csp_nonce }}">
+    :root { color-scheme: light; --ink:#17201d; --muted:#64706b; --line:#d8dfdb; --paper:#f5f7f4; --panel:#fff; --brand:#08766d; --danger:#a2382d; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    button,input,select,textarea { font:inherit; }
+    button { cursor:pointer; }
+    button:disabled { cursor:not-allowed; opacity:.55; }
+    .shell { min-height:100vh; display:grid; grid-template-columns:minmax(260px,340px) minmax(0,1fr); }
+    .catalog { padding:24px; border-right:1px solid var(--line); background:var(--panel); }
+    main { padding:32px; max-width:1500px; width:100%; }
+    h1,h2,h3,p { margin-top:0; }
+    h1 { margin-bottom:4px; font-size:2rem; }
+    h2 { font-size:1.2rem; }
+    .muted,.meta { color:var(--muted); }
+    .panel { margin-bottom:20px; padding:20px; border:1px solid var(--line); border-radius:12px; background:var(--panel); }
+    .field { display:grid; gap:7px; margin-bottom:14px; }
+    label,.label { font-weight:700; }
+    input[type="search"],select,textarea { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
+    textarea { min-height:210px; resize:vertical; }
+    input:focus,select:focus,textarea:focus,button:focus-visible { outline:3px solid rgba(8,118,109,.24); outline-offset:2px; }
+    .model-list { display:grid; gap:8px; margin-top:14px; }
+    .model { display:grid; grid-template-columns:auto 1fr; gap:10px; padding:11px; border:1px solid var(--line); border-radius:8px; }
+    .model:hover { border-color:var(--brand); }
+    .model-name { font-weight:750; overflow-wrap:anywhere; }
+    .model-detail { color:var(--muted); font-size:.82rem; overflow-wrap:anywhere; }
+    .row { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+    .spread { justify-content:space-between; }
+    .primary,.secondary { border:1px solid var(--brand); border-radius:8px; padding:10px 16px; font-weight:750; }
+    .primary { color:#fff; background:var(--brand); }
+    .secondary { color:var(--brand); background:#fff; }
+    .status { min-height:24px; margin:10px 0; color:var(--muted); }
+    .status.error { color:var(--danger); }
+    .results { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; }
+    .result { min-width:0; padding:17px; border:1px solid var(--line); border-radius:10px; background:#fff; }
+    .result pre,.best-output { margin:14px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
+    .error-text { color:var(--danger); }
+    .rank { margin:0 0 16px; padding:12px; border-left:4px solid var(--brand); background:#eef8f6; }
+    .consent { display:none; padding:9px 11px; border:1px solid #d8b56f; border-radius:8px; background:#fff8e8; }
+    .consent.visible { display:flex; }
+    .workspace { min-width:220px; }
+    .hidden { display:none !important; }
+    @media (max-width:800px) { .shell { grid-template-columns:1fr; } .catalog { border-right:0; border-bottom:1px solid var(--line); } main { padding:20px; } }
+  </style>
 </head>
 <body>
-    <div class="app-shell">
-        <aside class="left-rail p-5 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto">
-            <div class="flex items-start justify-between gap-3">
-                <div>
-                    <div class="text-[11px] tracking-[0.08em] text-[#7a8075] font-bold">LLMSwap</div>
-                    <h1 class="text-[30px] leading-9 font-black mt-1 tracking-normal">Arena</h1>
-                </div>
-                <div class="flex gap-2">
-                    <button id="catalogToggleBtn" class="icon-btn mobile-catalog-toggle" type="button" title="Show model catalog" aria-label="Show model catalog">
-                        <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
-                    </button>
-                    <a class="icon-btn" href="/api/provider-status" target="_blank" title="Provider status" aria-label="Provider status">
-                        <i data-lucide="activity" class="w-4 h-4"></i>
-                    </a>
-                </div>
-            </div>
+  <div class="shell">
+    <aside class="catalog" aria-labelledby="catalog-heading">
+      <h1>LLMSwap Arena</h1>
+      <p class="muted">Compare configured models through isolated provider clients.</p>
+      <div class="field">
+        <label for="model-search">Search models</label>
+        <input id="model-search" type="search" autocomplete="off" placeholder="Provider or model">
+      </div>
+      <div class="row spread">
+        <h2 id="catalog-heading">Model catalog</h2>
+        <span id="selected-count" class="meta" aria-live="polite">0 selected</span>
+      </div>
+      <div id="model-list" class="model-list" aria-live="polite"></div>
+    </aside>
 
-            <div class="mt-5 rounded-lg border border-[#dfe3d8] bg-[#eef8f5] p-3">
-                <div class="text-xs font-black uppercase tracking-[0.16em] text-[#0d766e]">Selected</div>
-                <div id="sidebarSelected" class="mt-2 space-y-2 text-sm"></div>
-                <button id="mobileChangeModelsBtn" type="button" class="mobile-catalog-toggle mt-3 w-full rounded-lg bg-[#0d766e] px-3 py-2 text-xs font-black text-white">Change models</button>
-            </div>
+    <main>
+      <form id="compare-form" class="panel">
+        <div class="field">
+          <label for="prompt">Prompt</label>
+          <textarea id="prompt" maxlength="65536" required placeholder="Ask the selected models anything"></textarea>
+          <span id="char-count" class="meta">0 / 65536 characters</span>
+        </div>
+        <div class="row spread">
+          <div class="field">
+            <label for="data-policy">Outbound data policy</label>
+            <select id="data-policy">
+              <option value="balanced" selected>Balanced</option>
+              <option value="strict">Strict</option>
+              <option value="redact">Redact</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <button id="compare-button" class="primary" type="submit" disabled>Compare</button>
+        </div>
+      </form>
 
-            <div class="catalog-body">
-                <div class="surface p-3 mt-5">
-                    <div class="flex items-center gap-2">
-                        <i data-lucide="search" class="w-4 h-4 text-[#7a8075]"></i>
-                        <input id="modelSearch" class="w-full outline-none text-sm bg-transparent" placeholder="Search models or providers">
-                    </div>
-                </div>
+      <section class="panel" aria-labelledby="results-heading">
+        <div class="row spread">
+          <div>
+            <h2 id="results-heading">Results</h2>
+            <p class="muted">Results arrive as each provider completes. Operational ranking uses latency, then estimated cost; it does not score answer quality.</p>
+          </div>
+          <button id="best-answer-button" class="secondary hidden" type="button">Create Best Answer</button>
+        </div>
+        <label id="consent-wrap" class="consent row" for="sharing-consent">
+          <input id="sharing-consent" type="checkbox">
+          Allow answers to cross providers
+        </label>
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+        <div id="rank" class="rank hidden"></div>
+        <div id="results" class="results"></div>
+      </section>
 
-                <div id="providerTabs" class="flex flex-wrap gap-2 mt-4"></div>
+      <section id="best-panel" class="panel hidden" aria-labelledby="best-heading">
+        <h2 id="best-heading">Best Answer synthesis</h2>
+        <pre id="best-output" class="best-output"></pre>
+      </section>
 
-                <div class="mt-4 flex items-center justify-between">
-                    <div class="text-sm font800 font-bold">Catalog <span id="selectedCount" class="text-[#6f766c] font-semibold">(0)</span></div>
-                    <button id="clearModelsBtn" class="text-xs font-bold text-[#0d766e] hover:text-[#0a5f59]" type="button">Clear</button>
-                </div>
+      <section class="panel" aria-labelledby="workspace-heading">
+        <h2 id="workspace-heading">Workspace</h2>
+        <p class="muted">Save the current comparison to an existing LLMSwap workspace.</p>
+        <div class="row">
+          <label for="workspace">Workspace</label>
+          <select id="workspace" class="workspace"><option value="">Select a workspace</option></select>
+          <button id="save-button" class="secondary" type="button" disabled>Save comparison</button>
+        </div>
+      </section>
+    </main>
+  </div>
 
-                <div id="modelList" class="mt-3 space-y-2"></div>
-            </div>
-        </aside>
+  <script nonce="{{ csp_nonce }}">
+  (() => {
+    "use strict";
+    const state = { models: [], selected: new Set(), results: [], prompt: "", rank: null };
+    const byId = (id) => document.getElementById(id);
+    const modelList = byId("model-list");
+    const resultsNode = byId("results");
+    const statusNode = byId("status");
 
-        <main class="p-5 lg:p-8">
-            <section class="work-grid">
-                <form id="compareForm" class="surface p-4 lg:p-5">
-                    <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-                        <div>
-                            <h2 class="text-xl font-black tracking-normal">Prompt</h2>
-                            <div id="charCount" class="text-xs text-[#6f766c] mt-1">0 chars</div>
-                        </div>
-                        <div class="flex gap-2">
-                            <button class="icon-btn" type="button" id="sampleCodeBtn" title="Code prompt" aria-label="Code prompt"><i data-lucide="braces" class="w-4 h-4"></i></button>
-                            <button class="icon-btn" type="button" id="sampleBriefBtn" title="Strategy prompt" aria-label="Strategy prompt"><i data-lucide="file-text" class="w-4 h-4"></i></button>
-                            <button class="icon-btn" type="button" id="clearPromptBtn" title="Clear prompt" aria-label="Clear prompt"><i data-lucide="x" class="w-4 h-4"></i></button>
-                        </div>
-                    </div>
-                    <textarea id="prompt" rows="11" class="w-full resize-y rounded-lg border border-[#dfe3d8] bg-[#fffefa] p-4 text-sm leading-6 outline-none focus:border-[#0d766e] focus:ring-4 focus:ring-[#0d766e1a]" placeholder="Ask the models anything..." required></textarea>
-                    <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
-                        <div id="selectedRail" class="flex flex-wrap gap-2"></div>
-                        <button id="compareBtn" class="inline-flex items-center gap-2 rounded-lg bg-[#0d766e] px-5 py-3 text-sm font-black text-white hover:bg-[#0a5f59] disabled:cursor-not-allowed disabled:opacity-45" type="submit" disabled>
-                            <i data-lucide="play" class="w-4 h-4"></i>
-                            Compare
-                        </button>
-                    </div>
-                </form>
+    function setStatus(message, error = false) {
+      statusNode.textContent = message;
+      statusNode.classList.toggle("error", error);
+    }
 
-                <aside class="space-y-4">
-                    <div class="surface p-4">
-                        <div class="text-xs uppercase tracking-[0.18em] text-[#7a8075] font-black">Run Summary</div>
-                        <div class="summary-grid mt-3">
-                            <div class="metric">
-                                <div class="text-xs text-[#6f766c]">Models</div>
-                                <div id="statModels" class="metric-value mono font-black mt-1">0</div>
-                            </div>
-                            <div class="metric">
-                                <div class="text-xs text-[#6f766c]">Tokens</div>
-                                <div id="statTotalTokensTop" class="metric-value mono font-black mt-1">0</div>
-                            </div>
-                            <div class="metric metric-wide">
-                                <div class="text-xs text-[#6f766c]">Fastest</div>
-                                <div id="statFastest" class="text-base font-black mt-1 leading-5">-</div>
-                            </div>
-                        </div>
-                        <button id="tokenHelpBtn" type="button" class="mt-3 flex w-full items-center justify-between rounded-lg border border-[#dfe3d8] bg-[#fbfaf6] px-3 py-2 text-left text-xs font-black text-[#43483f]">
-                            <span class="inline-flex items-center gap-2"><i data-lucide="calculator" class="w-3 h-3"></i> Token math</span>
-                            <i data-lucide="chevron-down" class="w-3 h-3"></i>
-                        </button>
-                        <div id="tokenHelp" class="hidden mt-2 rounded-lg border border-[#dfe3d8] bg-white p-3 text-xs leading-5 text-[#62685d]">
-                            <div class="grid grid-cols-3 gap-2 text-center">
-                                <div><div class="mono font-black text-[#151713]" id="statInputTokens">0</div><div>input</div></div>
-                                <div><div class="mono font-black text-[#151713]" id="statOutputTokens">0</div><div>output</div></div>
-                                <div><div class="mono font-black text-[#151713]" id="statTotalTokens">0</div><div>total</div></div>
-                            </div>
-                            <div class="mt-3 border-t border-[#eef0e8] pt-3">
-                                Tokens are chunks of text. The UI uses provider-reported usage when available; otherwise it estimates about 4 characters per token. Provider billing can differ, so use provider dashboards for exact cost.
-                            </div>
-                        </div>
-                    </div>
+    function modelLabel(model) {
+      return model.name || model.id || model.target;
+    }
 
-                    <div class="surface p-4">
-                        <div class="text-xs uppercase tracking-[0.18em] text-[#7a8075] font-black">Ranking</div>
-                        <div id="comparisonTable" class="mt-3 text-sm text-[#43483f]"></div>
-                    </div>
-                </aside>
-            </section>
+    function renderModels() {
+      const query = byId("model-search").value.trim().toLowerCase();
+      modelList.replaceChildren();
+      state.models.filter((model) => {
+        const text = [model.provider, model.id, model.name, model.description].join(" ").toLowerCase();
+        return !query || text.includes(query);
+      }).forEach((model) => {
+        const label = document.createElement("label");
+        label.className = "model";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = model.target;
+        checkbox.checked = state.selected.has(model.target);
+        checkbox.setAttribute("aria-label", `Select ${modelLabel(model)}`);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked && state.selected.size < 8) state.selected.add(model.target);
+          else state.selected.delete(model.target);
+          checkbox.checked = state.selected.has(model.target);
+          updateSelection();
+        });
+        const text = document.createElement("span");
+        const name = document.createElement("span");
+        name.className = "model-name";
+        name.textContent = modelLabel(model);
+        const detail = document.createElement("span");
+        detail.className = "model-detail";
+        detail.textContent = `${model.provider} · ${model.id}`;
+        text.append(name, document.createElement("br"), detail);
+        label.append(checkbox, text);
+        modelList.append(label);
+      });
+    }
 
-            <section id="loading" class="hidden surface p-4 mt-5">
-                <div class="flex items-center gap-3">
-                    <div class="spinner"></div>
-                    <div class="text-sm font-bold">Running comparison</div>
-                </div>
-            </section>
+    function updateSelection() {
+      byId("selected-count").textContent = `${state.selected.size} selected`;
+      byId("compare-button").disabled = state.selected.size === 0 || !byId("prompt").value.trim();
+    }
 
-            <section id="answerBoard" class="hidden surface mt-5 overflow-hidden">
-                <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#dfe3d8] bg-[#fbfaf6] p-4">
-                    <div>
-                        <div class="text-xs uppercase tracking-[0.18em] text-[#7a8075] font-black">Together View</div>
-                        <h2 class="text-lg font-black mt-1">Answers in one place</h2>
-                    </div>
-                    <div class="flex flex-wrap items-center justify-end gap-2">
-                        <label id="bestAnswerConsentWrap" class="hidden items-center gap-2 rounded-lg border border-[#e8c98f] bg-[#fff8ea] px-3 py-2 text-xs font-bold text-[#7b531c]">
-                            <input id="bestAnswerConsent" type="checkbox">
-                            Allow answers to cross providers
-                        </label>
-                        <button id="bestAnswerBtn" class="hidden inline-flex items-center gap-2 rounded-lg bg-[#0d766e] px-3 py-2 text-xs font-black text-white disabled:opacity-45" type="button">
-                            <i data-lucide="sparkles" class="w-3 h-3"></i> Create Best Answer
-                        </button>
-                        <button id="copyCombinedBtn" class="inline-flex items-center gap-2 rounded-lg border border-[#dfe3d8] bg-white px-3 py-2 text-xs font-black text-[#0d766e]" type="button">
-                            <i data-lucide="copy" class="w-3 h-3"></i> Copy combined
-                        </button>
-                    </div>
-                </div>
-                <div id="bestAnswerPanel" class="hidden border-b border-[#dfe3d8] bg-white p-4"></div>
-                <div id="answerBoardBody" class="p-4"></div>
-            </section>
+    function resultCard(result) {
+      const card = document.createElement("article");
+      card.className = "result";
+      const heading = document.createElement("h3");
+      heading.textContent = result.target || result.model || "Unknown model";
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const cost = result.cost_known === false || result.cost == null
+        ? "cost unknown"
+        : `$${Math.max(0, Number(result.cost)).toFixed(4)} estimated`;
+      meta.textContent = `${Number(result.time || 0).toFixed(2)}s · ${Math.max(0, Number(result.tokens || 0))} tokens · ${cost}`;
+      const answer = document.createElement("pre");
+      answer.className = result.error ? "error-text" : "";
+      answer.textContent = result.error || result.response || "No response";
+      card.append(heading, meta, answer);
+      return card;
+    }
 
-            <section id="results" class="mt-5 space-y-4"></section>
-        </main>
-    </div>
+    function renderResults() {
+      resultsNode.replaceChildren(...state.results.map(resultCard));
+      const successful = state.results.filter((item) => !item.error);
+      byId("best-answer-button").classList.toggle("hidden", successful.length < 2);
+      const providers = new Set(successful.map((item) => item.provider));
+      byId("consent-wrap").classList.toggle("visible", providers.size > 1);
+      byId("save-button").disabled = !state.results.length || !byId("workspace").value;
+    }
 
-    <script>
-        const state = {
-            modelsByProvider: {},
-            flatModels: [],
-            selectedProvider: "all",
-            selectedModels: new Set(),
-            results: [],
-            view: "ranked"
-        };
+    function renderRank(rank) {
+      const node = byId("rank");
+      if (!rank || !rank.winner) { node.classList.add("hidden"); return; }
+      node.textContent = `Operational leader: ${rank.winner}. ${rank.reasoning}`;
+      node.classList.remove("hidden");
+    }
 
-        const providerTabs = document.getElementById("providerTabs");
-        const modelList = document.getElementById("modelList");
-        const modelSearch = document.getElementById("modelSearch");
-        const selectedCount = document.getElementById("selectedCount");
-        const selectedRail = document.getElementById("selectedRail");
-        const sidebarSelected = document.getElementById("sidebarSelected");
-        const promptEl = document.getElementById("prompt");
-        const compareBtn = document.getElementById("compareBtn");
-        const resultsEl = document.getElementById("results");
-        const loadingEl = document.getElementById("loading");
-        const answerBoard = document.getElementById("answerBoard");
-        const answerBoardBody = document.getElementById("answerBoardBody");
-        const bestAnswerBtn = document.getElementById("bestAnswerBtn");
-        const bestAnswerPanel = document.getElementById("bestAnswerPanel");
-        const bestAnswerConsentWrap = document.getElementById("bestAnswerConsentWrap");
-        const bestAnswerConsent = document.getElementById("bestAnswerConsent");
-
-        const samples = {
-            code: "Review this API design for reliability, security, and developer experience. Give concrete improvements and a concise final recommendation.",
-            brief: "Create a launch plan for a Python package release. Include positioning, docs updates, verification, and risk checks."
-        };
-
-        function providerLabel(provider) {
-            const labels = { openai: "OpenAI", anthropic: "Anthropic", google: "Gemini", gemini: "Gemini", xai: "xAI", groq: "Groq", perplexity: "Perplexity", cohere: "Cohere", ollama: "Ollama", watsonx: "watsonx", sarvam: "Sarvam" };
-            return labels[provider] || provider;
+    async function readSse(response) {
+      if (!response.body) throw new Error("Streaming response body is unavailable");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const chunk = await reader.read();
+        buffer += decoder.decode(chunk.value || new Uint8Array(), { stream: !chunk.done });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+        for (const event of events) {
+          const line = event.split("\n").find((item) => item.startsWith("data: "));
+          if (!line) continue;
+          const data = JSON.parse(line.slice(6));
+          if (data.event === "result") { state.results.push(data); renderResults(); }
+          if (data.event === "operational_rank") { state.rank = data.data; renderRank(data.data); }
+          if (data.event === "complete") setStatus(`Completed ${state.results.length} model request(s).`);
         }
+        if (chunk.done) break;
+      }
+    }
 
-        function modelProvider(model) {
-            return model.provider || Object.entries(state.modelsByProvider).find(([, list]) => list.some(item => item.id === model.id))?.[0] || "custom";
+    const TOKEN_KEY = "llmswap_arena_bearer_token";
+    function authHeaders(extra = {}) {
+      const token = window.sessionStorage.getItem(TOKEN_KEY);
+      return token ? { ...extra, "X-LLMSwap-Arena-Token": token } : { ...extra };
+    }
+
+    async function bootstrapAuth() {
+      const hash = window.location.hash || "";
+      if (hash.startsWith("#bootstrap=")) {
+        const code = decodeURIComponent(hash.slice("#bootstrap=".length));
+        window.history.replaceState(null, "", window.location.pathname);
+        const resp = await fetch("/api/auth/exchange", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bootstrap: code })
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.token) window.sessionStorage.setItem(TOKEN_KEY, data.token);
         }
+      }
+    }
 
-        async function loadModels() {
-            const response = await fetch("/api/models");
-            const data = await response.json();
-            state.modelsByProvider = data.models || {};
-            state.flatModels = Object.entries(state.modelsByProvider).flatMap(([provider, models]) => models.map(model => ({ ...model, provider })));
-            renderProviders();
-            renderModels();
-            const starter = ["claude-sonnet-5", "gpt-5.6", "gemini-3.6-flash"].filter(id => state.flatModels.some(model => model.id === id));
-            starter.forEach(id => state.selectedModels.add(id));
-            renderModels();
-            updateSelection();
-        }
+    byId("compare-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const prompt = byId("prompt").value.trim();
+      if (!prompt || !state.selected.size) return;
+      state.prompt = prompt; state.results = []; state.rank = null;
+      renderResults(); renderRank(null); setStatus("Running comparison…");
+      byId("compare-button").disabled = true;
+      try {
+        const response = await fetch("/compare", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json", "Accept": "text/event-stream" }),
+          body: JSON.stringify({ prompt, models: [...state.selected], data_policy: byId("data-policy").value })
+        });
+        if (!response.ok) { const body = await response.json(); throw new Error(body.error || `Request failed (${response.status})`); }
+        await readSse(response);
+      } catch (error) { setStatus(error instanceof Error ? error.message : "Comparison failed", true); }
+      finally { updateSelection(); }
+    });
 
-        function renderProviders() {
-            const providers = ["all", ...Object.keys(state.modelsByProvider)];
-            providerTabs.innerHTML = providers.map(provider => `
-                <button class="provider-pill ${state.selectedProvider === provider ? "active" : ""}" data-provider="${provider}" type="button">
-                    ${provider === "all" ? "All" : providerLabel(provider)}
-                </button>
-            `).join("");
-            providerTabs.querySelectorAll("button").forEach(button => {
-                button.addEventListener("click", () => {
-                    state.selectedProvider = button.dataset.provider;
-                    renderProviders();
-                    renderModels();
-                });
-            });
-        }
+    byId("best-answer-button").addEventListener("click", async () => {
+      const successful = state.results.filter((item) => !item.error);
+      if (successful.length < 2) return;
+      setStatus("Synthesizing best answer…");
+      try {
+        const response = await fetch("/best-answer", {
+          method:"POST", headers:authHeaders({"Content-Type":"application/json"}),
+          body:JSON.stringify({ prompt:state.prompt, candidates:successful, judge:successful[0].target, data_policy:byId("data-policy").value, allow_cross_provider_sharing:byId("sharing-consent").checked })
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "Best Answer failed");
+        byId("best-output").textContent = body.best_answer || JSON.stringify(body, null, 2);
+        byId("best-panel").classList.remove("hidden");
+        setStatus("Best Answer complete.");
+      } catch (error) { setStatus(error instanceof Error ? error.message : "Best Answer failed", true); }
+    });
 
-        function renderModels() {
-            const search = modelSearch.value.trim().toLowerCase();
-            const models = state.flatModels.filter(model => {
-                const provider = modelProvider(model);
-                const providerMatch = state.selectedProvider === "all" || provider === state.selectedProvider;
-                const searchText = `${model.id} ${model.name} ${model.description || ""} ${providerLabel(provider)}`.toLowerCase();
-                return providerMatch && (!search || searchText.includes(search));
-            });
+    byId("save-button").addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/save-comparison", { method:"POST", headers:authHeaders({"Content-Type":"application/json"}), body:JSON.stringify({ workspace:byId("workspace").value, prompt:state.prompt, results:state.results, operational_rank:state.rank }) });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "Save failed");
+        setStatus("Comparison saved to the selected workspace.");
+      } catch (error) { setStatus(error instanceof Error ? error.message : "Save failed", true); }
+    });
 
-            modelList.innerHTML = models.map(model => {
-                const provider = modelProvider(model);
-                const selected = state.selectedModels.has(model.id);
-                return `
-                    <label class="model-row ${selected ? "selected" : ""}">
-                        <div class="flex gap-3">
-                            <input class="model-check mt-1" type="checkbox" value="${model.id}" ${selected ? "checked" : ""}>
-                            <div class="min-w-0 flex-1">
-                                <div class="flex items-center justify-between gap-2">
-                                    <div class="font-black text-sm truncate">${model.name || model.id}</div>
-                                    ${model.featured ? '<span class="text-[10px] font-black uppercase text-[#b66b18]">Top</span>' : ""}
-                                </div>
-                                <div class="text-xs text-[#62685d] mt-1 truncate">${providerLabel(provider)} · ${model.id}</div>
-                                <div class="text-[11px] text-[#7a8075] mt-2">${model.description || "Available model"}</div>
-                            </div>
-                        </div>
-                    </label>
-                `;
-            }).join("");
+    byId("prompt").addEventListener("input", () => { byId("char-count").textContent = `${byId("prompt").value.length} / 65536 characters`; updateSelection(); });
+    byId("model-search").addEventListener("input", renderModels);
+    byId("workspace").addEventListener("change", renderResults);
 
-            modelList.querySelectorAll("input").forEach(input => {
-                input.addEventListener("change", () => {
-                    if (input.checked) state.selectedModels.add(input.value);
-                    else state.selectedModels.delete(input.value);
-                    renderModels();
-                    updateSelection();
-                });
-            });
-        }
-
-        function updateSelection() {
-            const selected = [...state.selectedModels];
-            selectedCount.textContent = `(${selected.length})`;
-            compareBtn.disabled = selected.length === 0;
-            document.getElementById("statModels").textContent = selected.length;
-            selectedRail.innerHTML = selected.slice(0, 6).map(id => `<span class="rounded-full border border-[#dfe3d8] bg-white px-3 py-1 text-xs font-bold">${displayName(id)}</span>`).join("");
-            if (selected.length > 6) selectedRail.innerHTML += `<span class="rounded-full border border-[#dfe3d8] bg-white px-3 py-1 text-xs font-bold">+${selected.length - 6}</span>`;
-            sidebarSelected.innerHTML = selected.length ? selected.map(id => `
-                <div class="flex items-center justify-between gap-2 rounded-md bg-white px-3 py-2">
-                    <span class="min-w-0 truncate font-bold">${displayName(id)}</span>
-                    <button class="text-[#8a4230] hover:text-[#6f2f20]" type="button" data-remove-model="${id}" aria-label="Remove ${displayName(id)}">
-                        <i data-lucide="x" class="w-3 h-3"></i>
-                    </button>
-                </div>
-            `).join("") : '<div class="rounded-md bg-white px-3 py-2 text-xs text-[#62685d]">No models selected</div>';
-            sidebarSelected.querySelectorAll("[data-remove-model]").forEach(button => {
-                button.addEventListener("click", () => {
-                    state.selectedModels.delete(button.dataset.removeModel);
-                    renderModels();
-                    updateSelection();
-                });
-            });
-            lucide.createIcons();
-        }
-
-        function displayName(id) {
-            const model = state.flatModels.find(item => item.id === id);
-            return model?.name || id;
-        }
-
-        function providerForId(id) {
-            const model = state.flatModels.find(item => item.id === id);
-            return model ? modelProvider(model) : "custom";
-        }
-
-        function cardId(model) {
-            return `card-${model.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-        }
-
-        function createPendingCard(model, index) {
-            return `
-                <article id="${cardId(model)}" class="result-card p-4">
-                    <div class="flex items-center justify-between gap-4">
-                        <div class="flex items-center gap-3 min-w-0">
-                            <span class="rank-badge">${index + 1}</span>
-                            <div class="min-w-0">
-                                <h3 class="font-black truncate">${displayName(model)}</h3>
-                                <div class="text-xs text-[#6f766c] truncate">${model}</div>
-                            </div>
-                        </div>
-                        <div class="spinner"></div>
-                    </div>
-                </article>
-            `;
-        }
-
-        async function runComparison(event) {
-            event.preventDefault();
-            const prompt = promptEl.value.trim();
-            const models = [...state.selectedModels];
-            if (!prompt || models.length === 0) return;
-            state.results = [];
-            resultsEl.className = "mt-5 space-y-4";
-            resultsEl.innerHTML = models.map(createPendingCard).join("");
-            answerBoard.classList.add("hidden");
-            answerBoardBody.innerHTML = "";
-            bestAnswerPanel.classList.add("hidden");
-            bestAnswerPanel.innerHTML = "";
-            bestAnswerBtn.classList.add("hidden");
-            bestAnswerConsentWrap.classList.add("hidden");
-            bestAnswerConsent.checked = false;
-            loadingEl.classList.remove("hidden");
-            updateStats();
-
-            await Promise.all(models.map(async model => {
-                try {
-                    const response = await fetch("/compare", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ prompt, models: [model] })
-                    });
-                    const data = await response.json();
-                    const result = data.results?.[0] || { model, error: "No result returned", time: 0, tokens: 0, cost: 0 };
-                    state.results.push(result);
-                    renderResultCard(result);
-                    updateStats();
-                } catch (error) {
-                    const result = { model, error: error.message, time: 0, tokens: 0, cost: 0 };
-                    state.results.push(result);
-                    renderResultCard(result);
-                    updateStats();
-                }
-            }));
-
-            loadingEl.classList.add("hidden");
-            rerankResults();
-            renderAnswerBoard();
-        }
-
-        function scoreResult(result) {
-            if (result.error) return -1;
-            const speed = result.time > 0 ? result.tokens / result.time : 0;
-            const cost = Number(result.cost || 0);
-            const cheapness = Math.max(0, 10 - cost * 1600);
-            const speedScore = Math.min(speed / 18, 10);
-            return speedScore * 0.55 + cheapness * 0.25 + Math.min(result.tokens || 0, 1200) / 320;
-        }
-
-        function renderResultCard(result) {
-            const safeId = cardId(result.model);
-            const node = document.getElementById(safeId);
-            if (!node) return;
-            const isError = Boolean(result.error);
-            const speed = !isError && result.time > 0 ? Math.round(result.tokens / result.time) : 0;
-            const body = isError ? `<pre class="whitespace-pre-wrap rounded-lg bg-[#fff2f0] p-3 text-sm text-[#9f2b20]">${result.error}</pre>` : `<div class="markdown-content">${marked.parse(result.response || "")}</div>`;
-            node.innerHTML = `
-                <div class="border-b border-[#dfe3d8] bg-[#fbfaf6] p-4">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
-                        <div class="flex items-center gap-3 min-w-0">
-                            <span class="rank-badge" data-rank>·</span>
-                            <div class="min-w-0">
-                                <h3 class="font-black truncate">${displayName(result.model)}</h3>
-                                <div class="text-xs text-[#6f766c] truncate">${result.model}</div>
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-3 gap-2 text-right text-xs">
-                            <div><div class="text-[#7a8075]">Time</div><div class="font-black">${result.time || 0}s</div></div>
-                            <div><div class="text-[#7a8075]">Speed</div><div class="font-black">${speed}</div></div>
-                            <div><div class="text-[#7a8075]">Tokens</div><div class="font-black">${result.tokens || 0}</div></div>
-                        </div>
-                    </div>
-                </div>
-                <div class="p-4">${body}</div>
-                <div class="flex items-center justify-between gap-3 border-t border-[#dfe3d8] p-3 text-xs text-[#62685d]">
-                    <span>${result.tokens || 0} tokens</span>
-                    <button class="inline-flex items-center gap-1 font-black text-[#0d766e]" type="button" onclick="copyResult('${safeId}')">
-                        <i data-lucide="copy" class="w-3 h-3"></i> Copy
-                    </button>
-                </div>
-            `;
-            node.dataset.score = scoreResult(result);
-            node.dataset.model = result.model;
-            node.querySelectorAll("pre code").forEach(block => hljs.highlightElement(block));
-            lucide.createIcons();
-        }
-
-        function rerankResults() {
-            const cards = [...resultsEl.querySelectorAll(".result-card")].sort((a, b) => Number(b.dataset.score || -1) - Number(a.dataset.score || -1));
-            cards.forEach((card, index) => {
-                card.classList.toggle("winner", index === 0 && Number(card.dataset.score) >= 0);
-                const rank = card.querySelector("[data-rank]");
-                if (rank) rank.textContent = index + 1;
-                resultsEl.appendChild(card);
-            });
-            updateComparisonTable();
-        }
-
-        function renderAnswerBoard() {
-            const valid = [...state.results].filter(result => !result.error).sort((a, b) => scoreResult(b) - scoreResult(a));
-            if (!valid.length) return;
-
-            const winner = valid[0];
-            answerBoard.classList.remove("hidden");
-            if (valid.length >= 2) {
-                bestAnswerBtn.classList.remove("hidden");
-                const providers = new Set(valid.slice(0, 5).map(result => providerForId(result.model)));
-                bestAnswerConsentWrap.classList.toggle("hidden", providers.size <= 1);
-                bestAnswerConsentWrap.classList.toggle("flex", providers.size > 1);
-            }
-            answerBoardBody.innerHTML = `
-                <div class="mb-4 rounded-lg border border-[#f0d5a8] bg-[#fff8ea] p-3">
-                    <div class="text-xs uppercase tracking-[0.18em] text-[#b66b18] font-black">Recommended</div>
-                    <div class="mt-1 text-lg font-black">${displayName(winner.model)}</div>
-                    <div class="mt-1 text-sm text-[#62685d]">Use this first, then scan the other answers for missing details.</div>
-                </div>
-                <div class="grid gap-3 xl:grid-cols-${Math.min(valid.length, 3)}">
-                    ${valid.map((result, index) => {
-                        const excerpt = (result.response || "").replace(/\s+/g, " ").trim().slice(0, 520);
-                        const speed = result.time > 0 ? Math.round(result.tokens / result.time) : 0;
-                        return `
-                            <article class="rounded-lg border border-[#dfe3d8] bg-white p-3">
-                                <div class="flex items-start justify-between gap-3">
-                                    <div class="min-w-0">
-                                        <div class="text-xs font-black text-[#0d766e]">#${index + 1}</div>
-                                        <h3 class="truncate font-black">${displayName(result.model)}</h3>
-                                    </div>
-                                    <div class="mono text-right text-[11px] text-[#62685d]">${result.time || 0}s<br>${speed} tok/s</div>
-                                </div>
-                                <p class="mt-3 text-sm leading-6 text-[#43483f]">${escapeHtml(excerpt)}${excerpt.length >= 520 ? "..." : ""}</p>
-                            </article>
-                        `;
-                    }).join("")}
-                </div>
-            `;
-            lucide.createIcons();
-        }
-
-        async function createBestAnswer() {
-            const selectedOrder = [...state.selectedModels];
-            const candidates = selectedOrder
-                .map(model => state.results.find(result => result.model === model && !result.error))
-                .filter(Boolean)
-                .slice(0, 5);
-            if (candidates.length < 2) return;
-
-            const judge = candidates[0].model;
-            const crossProvider = candidates.some(result => providerForId(result.model) !== providerForId(judge));
-            if (crossProvider && !bestAnswerConsent.checked) {
-                showToast("Allow cross-provider sharing first");
-                return;
-            }
-
-            bestAnswerBtn.disabled = true;
-            bestAnswerPanel.classList.remove("hidden");
-            bestAnswerPanel.innerHTML = '<div class="flex items-center gap-3 text-sm font-bold"><div class="spinner"></div>Synthesizing and checking the answers...</div>';
-            try {
-                const response = await fetch("/best-answer", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        prompt: promptEl.value.trim(),
-                        candidates,
-                        judge,
-                        allow_cross_provider_sharing: crossProvider && bestAnswerConsent.checked
-                    })
-                });
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.error || "Best Answer failed");
-                const list = (title, items) => items?.length ? `
-                    <div class="mt-4">
-                        <div class="text-xs uppercase tracking-[0.18em] text-[#7a8075] font-black">${title}</div>
-                        <ul class="mt-2 list-disc space-y-1 pl-5 text-sm text-[#43483f]">${items.map(item => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
-                    </div>` : "";
-                bestAnswerPanel.innerHTML = `
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div><div class="text-xs uppercase tracking-[0.18em] text-[#0d766e] font-black">Best Answer</div><div class="mt-1 text-xs text-[#62685d]">Judge: ${escapeHtml(data.judge_provider)} · ${escapeHtml(data.judge_model)} · Agreement: ${escapeHtml(data.agreement_level)}</div></div>
-                        <button class="text-xs font-black text-[#0d766e]" type="button" id="copyBestAnswerBtn">Copy answer</button>
-                    </div>
-                    <div class="markdown-content mt-4">${marked.parse(data.best_answer || "")}</div>
-                    ${list("Agreement", data.agreement)}
-                    ${list("Disagreements", data.disagreements)}
-                    ${list("Cautions", data.cautions)}
-                    <div class="mt-4 text-xs text-[#7a8075]">${data.total_usage?.total_tokens || 0} total tokens · ${Number(data.latency || 0).toFixed(2)}s synthesis</div>
-                `;
-                document.getElementById("copyBestAnswerBtn").addEventListener("click", () => {
-                    navigator.clipboard.writeText(data.best_answer || "");
-                    showToast("Best Answer copied");
-                });
-                bestAnswerPanel.querySelectorAll("pre code").forEach(block => hljs.highlightElement(block));
-                lucide.createIcons();
-            } catch (error) {
-                bestAnswerPanel.innerHTML = `<div class="rounded-lg bg-[#fff2f0] p-3 text-sm text-[#9f2b20]">${escapeHtml(error.message)}</div>`;
-            } finally {
-                bestAnswerBtn.disabled = false;
-            }
-        }
-
-        function updateStats() {
-            const valid = state.results.filter(result => !result.error);
-            const fastest = [...valid].sort((a, b) => (a.time || 999) - (b.time || 999))[0];
-            const estimatedInputTokens = Math.max(0, Math.round(promptEl.value.length / 4));
-            const outputTokens = valid.reduce((sum, result) => sum + Math.max(0, Number(result.tokens || 0) - estimatedInputTokens), 0);
-            const totalTokens = valid.reduce((sum, result) => sum + Number(result.tokens || 0), 0);
-            document.getElementById("statTotalTokensTop").textContent = totalTokens;
-            document.getElementById("statFastest").textContent = fastest ? displayName(fastest.model).split(" ")[0] : "-";
-            document.getElementById("statInputTokens").textContent = valid.length ? estimatedInputTokens : 0;
-            document.getElementById("statOutputTokens").textContent = outputTokens;
-            document.getElementById("statTotalTokens").textContent = totalTokens;
-            updateComparisonTable();
-        }
-
-        function updateComparisonTable() {
-            const valid = [...state.results].filter(result => !result.error).sort((a, b) => scoreResult(b) - scoreResult(a));
-            document.getElementById("comparisonTable").innerHTML = valid.length ? valid.slice(0, 5).map((result, index) => `
-                <div class="flex items-center justify-between gap-3 border-b border-[#eef0e8] py-2 last:border-b-0">
-                    <div class="min-w-0">
-                        <div class="truncate font-black">${index + 1}. ${displayName(result.model)}</div>
-                        <div class="text-xs text-[#7a8075]">${result.tokens || 0} tokens</div>
-                    </div>
-                    <div class="text-right text-xs font-bold">${result.time || 0}s<br>${result.tokens || 0} tok</div>
-                </div>
-            `).join("") : '<div class="text-sm text-[#7a8075]">No results yet</div>';
-        }
-
-        function copyResult(id) {
-            const card = document.getElementById(id);
-            navigator.clipboard.writeText(card?.innerText || "");
-            showToast("Copied");
-        }
-
-        function copyCombinedAnswers() {
-            const valid = [...state.results].filter(result => !result.error).sort((a, b) => scoreResult(b) - scoreResult(a));
-            const text = valid.map((result, index) => `#${index + 1} ${displayName(result.model)}\n${result.response || ""}`).join("\n\n---\n\n");
-            navigator.clipboard.writeText(text);
-            showToast("Combined answers copied");
-        }
-
-        function escapeHtml(value) {
-            return value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" }[char]));
-        }
-
-        function showToast(message) {
-            const toast = document.createElement("div");
-            toast.className = "toast";
-            toast.textContent = message;
-            document.body.appendChild(toast);
-            setTimeout(() => toast.remove(), 1800);
-        }
-
-        document.getElementById("compareForm").addEventListener("submit", runComparison);
-        document.getElementById("clearModelsBtn").addEventListener("click", () => { state.selectedModels.clear(); renderModels(); updateSelection(); });
-        document.getElementById("clearPromptBtn").addEventListener("click", () => { promptEl.value = ""; promptEl.focus(); updateCharCount(); });
-        document.getElementById("sampleCodeBtn").addEventListener("click", () => { promptEl.value = samples.code; updateCharCount(); });
-        document.getElementById("sampleBriefBtn").addEventListener("click", () => { promptEl.value = samples.brief; updateCharCount(); });
-        document.getElementById("tokenHelpBtn").addEventListener("click", () => document.getElementById("tokenHelp").classList.toggle("hidden"));
-        document.getElementById("copyCombinedBtn").addEventListener("click", copyCombinedAnswers);
-        bestAnswerBtn.addEventListener("click", createBestAnswer);
-        document.getElementById("catalogToggleBtn").addEventListener("click", () => document.querySelector(".left-rail").classList.toggle("catalog-open"));
-        document.getElementById("mobileChangeModelsBtn").addEventListener("click", () => document.querySelector(".left-rail").classList.add("catalog-open"));
-        modelSearch.addEventListener("input", renderModels);
-        promptEl.addEventListener("input", updateCharCount);
-        function updateCharCount() { document.getElementById("charCount").textContent = `${promptEl.value.length} chars`; }
-        window.addEventListener("DOMContentLoaded", async () => { await loadModels(); updateCharCount(); lucide.createIcons(); });
-    </script>
+    bootstrapAuth().then(() => Promise.all([
+      fetch("/api/models", { headers: authHeaders() }).then((response) => response.ok ? response.json() : Promise.reject(new Error("Model catalog unavailable"))),
+      fetch("/api/workspaces", { headers: authHeaders() }).then((response) => response.ok ? response.json() : [])
+    ])).then(([catalog, workspaces]) => {
+      state.models = Object.values(catalog.models || {}).flat();
+      (catalog.featured || []).slice(0, 2).forEach((model) => state.selected.add(model.target));
+      renderModels(); updateSelection();
+      const selector = byId("workspace");
+      workspaces.forEach((workspace) => {
+        const option = document.createElement("option");
+        option.value = workspace.workspace_id;
+        option.textContent = workspace.project_name || workspace.workspace_id;
+        selector.append(option);
+      });
+    }).catch((error) => setStatus(error.message, true));
+  })();
+  </script>
 </body>
 </html>

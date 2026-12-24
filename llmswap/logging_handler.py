@@ -4,7 +4,17 @@ import json
 import logging
 import os
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
+
+from .private_storage import ensure_private_dir, open_private_append
+from .security import remove_sensitive_data
+
+
+class _PrivateFileHandler(logging.FileHandler):
+    """FileHandler that creates and opens log files with O_NOFOLLOW and 0600 mode."""
+
+    def _open(self):
+        return open_private_append(self.baseFilename, mode=0o600, encoding="utf-8")
 
 
 class LLMLogger:
@@ -17,30 +27,55 @@ class LLMLogger:
             log_file: Path to log file
             log_level: Logging level ("debug", "info", "warning", "error")
         """
-        self.log_file = log_file
+        expanded = os.path.abspath(os.path.expanduser(log_file))
+        ensure_private_dir(os.path.dirname(expanded))
+        self.log_file = expanded
 
-        # Create directory if it doesn't exist
-        os.makedirs(os.path.dirname(log_file), exist_ok=True)
-
-        # Configure logger
-        self.logger = logging.getLogger("llmswap")
+        # Use an unregistered per-instance logger so constructing one client
+        # cannot remove or replace handlers owned by another client or by the
+        # host application.
+        self.logger = logging.Logger(
+            f"llmswap.client.{id(self):x}",
+            level=getattr(logging, log_level.upper()),
+        )
+        self.logger.propagate = False
         self.logger.setLevel(getattr(logging, log_level.upper()))
 
-        # Remove existing handlers
-        for handler in self.logger.handlers[:]:
-            self.logger.removeHandler(handler)
+        # Add private file handler (O_NOFOLLOW + 0600 at creation)
+        self._handler: Optional[logging.FileHandler] = _PrivateFileHandler(
+            self.log_file
+        )
+        self._handler.setLevel(getattr(logging, log_level.upper()))
 
-        # Add file handler
-        handler = logging.FileHandler(log_file)
-        handler.setLevel(getattr(logging, log_level.upper()))
-
-        # JSON formatter
         formatter = logging.Formatter(
             "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
         )
-        handler.setFormatter(formatter)
+        self._handler.setFormatter(formatter)
 
-        self.logger.addHandler(handler)
+        self.logger.addHandler(self._handler)
+
+    @staticmethod
+    def _safe_metadata(value: Any) -> Any:
+        """Keep operational metadata serializable and secret-free."""
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            return remove_sensitive_data(value)
+        if isinstance(value, dict):
+            safe = {}
+            for key, item in value.items():
+                key_text = str(key)
+                if any(
+                    marker in key_text.lower()
+                    for marker in ("secret", "token", "key", "authorization")
+                ):
+                    safe[key_text] = "[HIDDEN]"
+                else:
+                    safe[key_text] = LLMLogger._safe_metadata(item)
+            return safe
+        if isinstance(value, (list, tuple)):
+            return [LLMLogger._safe_metadata(item) for item in value]
+        return f"<{type(value).__name__}>"
 
     def log_request(
         self,
@@ -66,9 +101,29 @@ class LLMLogger:
         }
 
         if metadata:
-            log_data.update(metadata)
+            # Keep caller/provider metadata in its own namespace so it cannot
+            # forge event identity, timestamps, provider/model, or measurements.
+            log_data["metadata"] = self._safe_metadata(metadata)
 
         self.logger.info(json.dumps(log_data))
+
+    def close(self) -> None:
+        """Flush and close this instance's file handler idempotently."""
+
+        handler = getattr(self, "_handler", None)
+        if handler is None:
+            return
+        self.logger.removeHandler(handler)
+        handler.flush()
+        handler.close()
+        self._handler = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
 
     def log_response(
         self,
@@ -97,6 +152,6 @@ class LLMLogger:
         }
 
         if metadata:
-            log_data.update(metadata)
+            log_data["metadata"] = self._safe_metadata(metadata)
 
         self.logger.info(json.dumps(log_data))

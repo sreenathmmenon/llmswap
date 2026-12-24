@@ -21,7 +21,10 @@ python examples/customer_demos/mcp_account_agent/account_agent.py
 ```
 
 The MCP demo additionally requires Node.js/npm because it launches
-`@modelcontextprotocol/server-filesystem` through `npx`.
+the pinned `@modelcontextprotocol/server-filesystem@2026.7.10` package through
+`npx`. It scopes that server to the included sample-data directory and uses an
+explicit read-only Execution Guard policy; write/edit/move/create tools are
+denied.
 
 Each project reads the included sample data, prints its result, and saves a
 generated artifact under that project's ignored `outputs/` directory.

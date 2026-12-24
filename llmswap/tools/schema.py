@@ -5,7 +5,8 @@ This module provides the Tool class for defining tools/functions that can be
 used with any LLM provider (Anthropic, OpenAI, Gemini, etc.).
 """
 
-from typing import Dict, List, Any, Optional
+from copy import deepcopy
+from typing import Any, Dict, List, Optional
 
 
 class Tool:
@@ -35,6 +36,8 @@ class Tool:
         description: str,
         parameters: Dict[str, Any],
         required: Optional[List[str]] = None,
+        *,
+        input_schema: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize a Tool definition.
@@ -64,12 +67,17 @@ class Tool:
         if not isinstance(parameters, dict):
             raise ValueError("Parameters must be a dictionary")
 
-        # Validate required list
+        if input_schema is not None and not isinstance(input_schema, dict):
+            raise ValueError("Input schema must be a dictionary")
+
+        # Legacy parameter-only tools require every required name to appear in
+        # the synthetic properties map. A complete caller-supplied JSON Schema
+        # may validly require a name while allowing it through additionalProperties.
         if required is not None:
             if not isinstance(required, list):
                 raise ValueError("Required must be a list of parameter names")
             for req_param in required:
-                if req_param not in parameters:
+                if input_schema is None and req_param not in parameters:
                     raise ValueError(
                         f"Required parameter '{req_param}' not found in parameters"
                     )
@@ -78,6 +86,14 @@ class Tool:
         self.description = description.strip()
         self.parameters = parameters
         self.required = required if required is not None else []
+        if input_schema is None:
+            self.input_schema = {
+                "type": "object",
+                "properties": deepcopy(parameters),
+                "required": list(self.required),
+            }
+        else:
+            self.input_schema = deepcopy(input_schema)
 
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -105,11 +121,7 @@ class Tool:
         return {
             "name": self.name,
             "description": self.description,
-            "input_schema": {
-                "type": "object",
-                "properties": self.parameters,
-                "required": self.required,
-            },
+            "input_schema": deepcopy(self.input_schema),
         }
 
     def to_openai_format(self) -> Dict[str, Any]:
@@ -126,11 +138,7 @@ class Tool:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": self.parameters,
-                    "required": self.required,
-                },
+                "parameters": deepcopy(self.input_schema),
             },
         }
 
@@ -146,11 +154,7 @@ class Tool:
         return {
             "name": self.name,
             "description": self.description,
-            "parameters": {
-                "type": "object",
-                "properties": self.parameters,
-                "required": self.required,
-            },
+            "parameters": deepcopy(self.input_schema),
         }
 
     def __repr__(self) -> str:

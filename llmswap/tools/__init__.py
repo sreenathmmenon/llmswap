@@ -5,7 +5,7 @@ This module provides tool/function calling capabilities that work across
 all LLM providers.
 """
 
+from .response import EnhancedResponse, ToolCall, create_enhanced_response
 from .schema import Tool
-from .response import ToolCall, EnhancedResponse, create_enhanced_response
 
-__all__ = ["Tool", "ToolCall", "EnhancedResponse", "create_enhanced_response"]
+__all__ = ["EnhancedResponse", "Tool", "ToolCall", "create_enhanced_response"]

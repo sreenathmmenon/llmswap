@@ -1,21 +1,265 @@
 """LLM provider implementations."""
 
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Dict, Mapping, Optional
 
-from .response import LLMResponse
-from .exceptions import (
-    ProviderError,
-    ConfigurationError,
-    RateLimitError,
-    AuthenticationError,
-    TimeoutError,
-    InvalidRequestError,
-    QuotaExceededError,
+from .capabilities import (
+    build_anthropic_kwargs,
+    build_cohere_kwargs,
+    build_gemini_config_kwargs,
+    build_ollama_payload_options,
+    build_openai_kwargs,
+    normalize_reasoning_effort,
+    resolve_env_reasoning_effort,
+    sanitize_provider_options,
 )
-from .security import safe_error_string
+
+from .exceptions import (
+    AuthenticationError,
+    ConfigurationError,
+    InvalidRequestError,
+    ProviderError,
+    QuotaExceededError,
+    RateLimitError,
+    TimeoutError,
+)
+from .provider_registry import (
+    get_provider_credential_env_label,
+    resolve_provider_api_key,
+)
+from .response import LLMResponse
+
+_SARVAM_GLOBAL_WORKER_SLOTS = threading.BoundedSemaphore(16)
+
+
+def _require_model(model: Optional[str], provider_name: str) -> str:
+    """Return a configured model or fail before entering a provider SDK."""
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigurationError(
+            f"A model is required for the {provider_name} provider."
+        )
+    return model
+
+
+def _response_text(content: object) -> str:
+    """Extract only explicit text from provider response content.
+
+    Several SDKs represent content as a nullable string or a heterogeneous list
+    of text, reasoning, and tool blocks.  Tool/reasoning payloads must not be
+    stringified into a customer-facing answer, so only ``text`` fields are used.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+                continue
+            if isinstance(block, dict):
+                text = block.get("text")
+            else:
+                text = getattr(block, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    text = getattr(content, "text", None)
+    return text if isinstance(text, str) else ""
+
+
+def _extract_reasoning_content(response: object, provider_name: str) -> Optional[str]:
+    """Extract provider-specific reasoning or thinking traces without altering answer text."""
+    parts: list[str] = []
+    if provider_name == "anthropic":
+        content = getattr(response, "content", None)
+        if isinstance(content, (list, tuple)):
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "thinking" and isinstance(
+                        block.get("thinking"), str
+                    ):
+                        parts.append(block["thinking"])
+                elif getattr(block, "type", None) == "thinking":
+                    thinking = getattr(block, "thinking", None)
+                    if isinstance(thinking, str):
+                        parts.append(thinking)
+    elif provider_name == "gemini":
+        candidates = getattr(response, "candidates", None)
+        if isinstance(candidates, (list, tuple)) and candidates:
+            content_obj = getattr(candidates[0], "content", None)
+            cand_parts = getattr(content_obj, "parts", None)
+            if isinstance(cand_parts, (list, tuple)):
+                for part in cand_parts:
+                    is_thought = (
+                        part.get("thought", False)
+                        if isinstance(part, dict)
+                        else getattr(part, "thought", False)
+                    )
+                    if is_thought:
+                        text = (
+                            part.get("text")
+                            if isinstance(part, dict)
+                            else getattr(part, "text", None)
+                        )
+                        if isinstance(text, str) and text:
+                            parts.append(text)
+    elif provider_name == "ollama":
+        if isinstance(response, dict):
+            thinking = response.get("thinking")
+            if not isinstance(thinking, str):
+                msg = response.get("message")
+                if isinstance(msg, dict):
+                    thinking = msg.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                parts.append(thinking)
+    elif provider_name in {"openai", "xai", "groq", "perplexity", "sarvam"}:
+        # Chat Completions shape: choices[0].message.reasoning_content / .reasoning
+        choices = getattr(response, "choices", None)
+        if isinstance(choices, (list, tuple)) and choices:
+            msg = getattr(choices[0], "message", None)
+            for attr in ("reasoning_content", "reasoning"):
+                val = getattr(msg, attr, None)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+                    break
+        # OpenAI / xAI Responses API shape: output items with type == "reasoning"
+        output_items = getattr(response, "output", None)
+        if isinstance(output_items, (list, tuple)):
+            for item in output_items:
+                item_type = (
+                    item.get("type")
+                    if isinstance(item, dict)
+                    else getattr(item, "type", None)
+                )
+                if item_type == "reasoning":
+                    summaries = (
+                        item.get("summary")
+                        if isinstance(item, dict)
+                        else getattr(item, "summary", None)
+                    )
+                    if isinstance(summaries, (list, tuple)):
+                        for summary in summaries:
+                            text = (
+                                summary.get("text")
+                                if isinstance(summary, dict)
+                                else getattr(summary, "text", None)
+                            )
+                            if isinstance(text, str) and text:
+                                parts.append(text)
+        # Raw dict fallback (e.g., Sarvam JSON)
+        if not parts and isinstance(response, dict):
+            raw_choices = response.get("choices")
+            if isinstance(raw_choices, list) and raw_choices:
+                msg = raw_choices[0].get("message", {})
+                if isinstance(msg, dict):
+                    for key in ("reasoning_content", "reasoning"):
+                        val = msg.get(key)
+                        if isinstance(val, str) and val:
+                            parts.append(val)
+                            break
+    joined = "\n".join(p for p in parts if p)
+    return joined if joined else None
+
+
+def _token_count(value: object) -> int:
+    """Normalize an SDK token counter without accepting booleans/negatives."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float) and value.is_integer():
+        return max(0, int(value))
+    return 0
+
+
+def _openai_token_usage(response: object) -> dict[str, int]:
+    usage = getattr(response, "usage", None)
+    return {
+        "prompt_tokens": _token_count(getattr(usage, "prompt_tokens", 0)),
+        "completion_tokens": _token_count(getattr(usage, "completion_tokens", 0)),
+    }
+
+
+def _cohere_token_usage(response: object) -> dict[str, int]:
+    usage = getattr(response, "usage", None)
+    billed_units = getattr(usage, "billed_units", None)
+    return {
+        "input_tokens": _token_count(getattr(billed_units, "input_tokens", 0)),
+        "output_tokens": _token_count(getattr(billed_units, "output_tokens", 0)),
+    }
+
+
+def _safe_status_code(value: object) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+        return value
+    return None
+
+
+def _safe_retry_after(value: object) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and 0 <= value <= 86_400:
+        return int(value)
+    return None
+
+
+def _rate_limit_error(provider_name: str, retry_after: object) -> RateLimitError:
+    message = "Rate limit exceeded. Wait before retrying or switch providers."
+    retry_seconds = _safe_retry_after(retry_after)
+    if retry_seconds is None:
+        return RateLimitError(provider_name, message)
+    return RateLimitError(provider_name, message, retry_after=retry_seconds)
+
+
+def _generic_provider_error(
+    provider_name: str, status_code: object = None
+) -> ProviderError:
+    message = "Provider request failed. Retry or switch providers."
+    public_status = _safe_status_code(status_code)
+    if public_status is None:
+        return ProviderError(provider_name, message, error_type="unknown")
+    return ProviderError(
+        provider_name,
+        message,
+        error_type="unknown",
+        status_code=public_status,
+    )
+
+
+_TRUSTED_LOCAL_PROVIDER_MESSAGES = frozenset(
+    {
+        "Translation models do not support chat method",
+        "Request worker capacity is exhausted; wait for timed-out requests to finish",
+        "Global Sarvam request capacity is exhausted; retry later",
+        "Request did not complete",
+        "Request failed without an exception",
+        "Provider returned an invalid JSON object",
+        "Provider response exceeded 10 MiB",
+        "Provider returned an empty response",
+        "Streaming not supported by Sarvam AI",
+    }
+)
+
+
+def _trusted_local_message(error: ProviderError) -> Optional[str]:
+    """Return only messages authored locally, never provider-supplied text."""
+    message = getattr(error, "safe_message", None)
+    if isinstance(message, str) and message in _TRUSTED_LOCAL_PROVIDER_MESSAGES:
+        return message
+    if isinstance(error, TimeoutError) and isinstance(message, str):
+        if message.startswith("Request exceeded the ") and message.endswith(
+            "s total deadline"
+        ):
+            return "Request exceeded the configured total deadline"
+        if message == "Response exceeded the total deadline":
+            return message
+    return None
 
 
 def clean_api_key(api_key: Optional[str]) -> Optional[str]:
@@ -47,10 +291,15 @@ def validate_api_key(api_key: Optional[str], provider_name: str) -> None:
     Raises:
         AuthenticationError: If API key is invalid or improperly formatted
     """
+    try:
+        credential_label = get_provider_credential_env_label(provider_name)
+    except KeyError:
+        credential_label = f"{provider_name.upper()}_API_KEY"
+
     if not api_key:
         raise AuthenticationError(
             provider_name,
-            f"{provider_name.upper()}_API_KEY not found or empty. "
+            f"{credential_label} not found or empty. "
             f"Set the environment variable or pass api_key parameter.",
         )
 
@@ -59,35 +308,38 @@ def validate_api_key(api_key: Optional[str], provider_name: str) -> None:
         raise AuthenticationError(
             provider_name,
             f"API key appears invalid (too short: {len(api_key)} chars). "
-            f"Check your {provider_name.upper()}_API_KEY.",
+            f"Check your {credential_label}.",
         )
 
-    # Check for common placeholder/invalid values
-    invalid_patterns = [
+    # Check for common placeholder/invalid values without false positives on real keys
+    invalid_patterns = (
         "your_api_key",
-        "invalid",
+        "your-api-key",
         "test_key",
         "placeholder",
-        "xxx",
-        "abc123",
         "sk-test",
         "demo_key",
-    ]
+        "changeme",
+    )
     api_key_lower = api_key.lower()
     for pattern in invalid_patterns:
         if pattern in api_key_lower:
             raise AuthenticationError(
                 provider_name,
                 f"API key appears to be a placeholder or test value. "
-                f"Please set a valid {provider_name.upper()}_API_KEY.",
+                f"Please set a valid {credential_label}.",
             )
 
 
-def classify_and_raise_error(
+def classify_provider_error(
     provider_name: str, error: Exception, api_key: Optional[str] = None
-):
-    """
-    Classify error and raise appropriate specific exception.
+) -> ProviderError:
+    """Build a secret-safe public exception without retaining ``error``.
+
+    Callers must leave the provider SDK's ``except`` block before raising the
+    returned exception. Python automatically attaches the active exception as
+    ``__context__`` even when ``raise ... from None`` is used, so raising here
+    would make the raw provider response reachable to traceback collectors.
 
     Works for ALL providers (Anthropic, OpenAI, Gemini, Groq, Cohere,
     Perplexity, WatsonX, xAI, Ollama, Sarvam).
@@ -98,11 +350,92 @@ def classify_and_raise_error(
         api_key: API key to remove from error messages (security)
     """
     if isinstance(error, ProviderError):
-        raise error
+        local_message = _trusted_local_message(error)
+        if isinstance(error, RateLimitError):
+            return _rate_limit_error(provider_name, error.retry_after)
+        if isinstance(error, AuthenticationError):
+            return AuthenticationError(
+                provider_name,
+                "Authentication failed. Check your API key is valid and active.",
+                status_code=_safe_status_code(error.status_code),
+            )
+        if isinstance(error, TimeoutError):
+            return TimeoutError(
+                provider_name,
+                local_message or "Request timed out. Check your network or try again.",
+            )
+        if isinstance(error, InvalidRequestError):
+            return InvalidRequestError(
+                provider_name,
+                "Invalid request. Check request parameters and model compatibility.",
+            )
+        if isinstance(error, QuotaExceededError):
+            return QuotaExceededError(
+                provider_name, "API quota exceeded. Check your account limits."
+            )
+        if local_message is not None:
+            error_type = "capacity" if error.error_type == "capacity" else "unknown"
+            public_status = _safe_status_code(error.status_code)
+            if public_status is None:
+                return ProviderError(
+                    provider_name, local_message, error_type=error_type
+                )
+            return ProviderError(
+                provider_name,
+                local_message,
+                error_type=error_type,
+                status_code=public_status,
+            )
+        return _generic_provider_error(provider_name, error.status_code)
 
-    error_text = str(error).lower()
-    response = getattr(error, "response", None)
-    status_code = getattr(response, "status_code", None)
+    # Providers migrated to the normalized adapter already carry a classified,
+    # secret-safe error.  Preserve LLMSwap's established public exception
+    # classes without re-classifying raw provider text.
+    from .provider_platform.adapters.base import AdapterError
+    from .provider_platform.contracts import ErrorCategory
+
+    if isinstance(error, AdapterError):
+        normalized = error.error
+        if normalized.category in {
+            ErrorCategory.AUTHENTICATION,
+            ErrorCategory.PERMISSION,
+        }:
+            return AuthenticationError(
+                provider_name,
+                "Authentication failed. Check your API key is valid and active.",
+                status_code=normalized.status_code,
+            )
+        if normalized.category is ErrorCategory.RATE_LIMIT:
+            return _rate_limit_error(provider_name, normalized.retry_after_seconds)
+        if normalized.category in {
+            ErrorCategory.TIMEOUT,
+            ErrorCategory.NETWORK,
+        }:
+            return TimeoutError(
+                provider_name, "Request timed out. Check your network or try again."
+            )
+        if normalized.category in {
+            ErrorCategory.INVALID_REQUEST,
+        }:
+            return InvalidRequestError(
+                provider_name,
+                "Invalid request. Check request parameters and model compatibility.",
+            )
+        return _generic_provider_error(provider_name, normalized.status_code)
+
+    try:
+        error_text = str(error).lower()
+    except Exception:
+        error_text = ""
+    try:
+        response = getattr(error, "response", None)
+        response_status = getattr(response, "status_code", None)
+        error_status = getattr(error, "status_code", None)
+        error_code = getattr(error, "code", None)
+    except Exception:
+        response_status = error_status = error_code = None
+    raw_status_code = response_status or error_status or error_code
+    status_code = _safe_status_code(raw_status_code)
 
     # Extract retry-after from rate limit responses (if present)
     retry_after = None
@@ -120,8 +453,10 @@ def classify_and_raise_error(
         "authentication failed",
         "authentication error",
         "invalid api key",
+        "api key not valid",
         "incorrect api key",
         "invalid_api_key",
+        "api_key_invalid",
         "forbidden",
     ]
     if (
@@ -129,9 +464,10 @@ def classify_and_raise_error(
         or any(marker in error_text for marker in auth_markers)
         or any(code in error_text for code in ["error code: 401", "error code: 403"])
     ):
-        raise AuthenticationError(
+        return AuthenticationError(
             provider_name,
             "Authentication failed. Check your API key is valid and active.",
+            status_code=status_code,
         )
 
     # Check for rate limits (429, too many requests, quota)
@@ -139,17 +475,19 @@ def classify_and_raise_error(
         word in error_text
         for word in ["429", "rate limit", "too many requests", "requests per"]
     ):
-        raise RateLimitError(
-            provider_name,
-            "Rate limit exceeded. Wait before retrying or switch providers.",
-            retry_after=retry_after,
-        )
+        return _rate_limit_error(provider_name, retry_after)
 
     # Check for quota exceeded (different from rate limit)
-    if any(
-        word in error_text for word in ["quota", "exceeded", "insufficient", "credits"]
-    ):
-        raise QuotaExceededError(
+    quota_markers = [
+        "quota exceeded",
+        "quota_exceeded",
+        "insufficient quota",
+        "insufficient_quota",
+        "insufficient credits",
+        "credit balance",
+    ]
+    if any(marker in error_text for marker in quota_markers):
+        return QuotaExceededError(
             provider_name, "API quota exceeded. Check your account limits."
         )
 
@@ -158,7 +496,7 @@ def classify_and_raise_error(
         word in error_text
         for word in ["timeout", "connection", "network", "unreachable", "timed out"]
     ):
-        raise TimeoutError(
+        return TimeoutError(
             provider_name, "Request timed out. Check your network or try again."
         )
 
@@ -173,14 +511,28 @@ def classify_and_raise_error(
             "invalid parameter",
         ]
     ):
-        safe_msg = safe_error_string(error, api_key)
-        raise InvalidRequestError(provider_name, f"Invalid request: {safe_msg}")
+        return InvalidRequestError(
+            provider_name,
+            "Invalid request. Check request parameters and model compatibility.",
+        )
 
-    # Unknown error - use safe generic ProviderError
-    safe_msg = safe_error_string(error, api_key)
-    raise ProviderError(
-        provider_name, f"Request failed: {safe_msg}", error_type="unknown"
-    )
+    # Unknown provider bodies may include prompts, keys, or response headers.
+    # Never reflect them into public exception strings or retained attributes.
+    return _generic_provider_error(provider_name, status_code)
+
+
+def classify_and_raise_error(
+    provider_name: str, error: Exception, api_key: Optional[str] = None
+):
+    """Compatibility wrapper for callers that do not have an active exception.
+
+    Provider implementations use :func:`classify_provider_error` and raise only
+    after leaving their SDK ``except`` scope. Keeping this wrapper preserves the
+    long-standing test/helper API without encouraging unsafe internal use.
+    """
+
+    failure = classify_provider_error(provider_name, error, api_key)
+    raise failure from None
 
 
 class BaseProvider(ABC):
@@ -193,12 +545,17 @@ class BaseProvider(ABC):
     @abstractmethod
     def query(self, prompt: str) -> LLMResponse:
         """Send query to the LLM provider."""
-        pass
 
     @abstractmethod
     def is_available(self) -> bool:
         """Check if provider is available and configured."""
-        pass
+
+    def close(self) -> None:
+        """Close an SDK transport when the provider owns one."""
+        client = getattr(self, "client", None)
+        close = getattr(client, "close", None)
+        if close is not None:
+            close()
 
 
 class AnthropicProvider(BaseProvider):
@@ -219,17 +576,32 @@ class AnthropicProvider(BaseProvider):
                 "anthropic package not installed. Run: pip install anthropic"
             )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            model = _require_model(self.model, "anthropic")
+            extra_kwargs = build_anthropic_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             response = self.client.messages.create(
-                model=self.model,
-                max_tokens=4000,
+                model=model,
                 messages=[{"role": "user", "content": prompt}],
+                **extra_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.content[0].text
+            content = _response_text(response.content)
 
             return LLMResponse(
                 content=content,
@@ -244,23 +616,68 @@ class AnthropicProvider(BaseProvider):
                     "input_tokens": response.usage.input_tokens,
                     "output_tokens": response.usage.output_tokens,
                 },
+                reasoning_content=_extract_reasoning_content(response, "anthropic"),
             )
         except Exception as e:
-            classify_and_raise_error("anthropic", e, self.api_key)
+            failure = classify_provider_error("anthropic", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
-    def chat(self, messages: list) -> LLMResponse:
+    @staticmethod
+    def _split_system_messages(messages: list) -> tuple[Optional[str], list]:
+        """Extract system role messages into Anthropic's top-level system parameter."""
+        system_parts: list[str] = []
+        non_system: list = []
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                content = msg.get("content", "")
+                if isinstance(content, str) and content.strip():
+                    system_parts.append(content)
+                elif isinstance(content, list):
+                    text_bits = [
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    ]
+                    if text_bits:
+                        system_parts.append("\n".join(text_bits))
+            else:
+                non_system.append(msg)
+        return ("\n\n".join(system_parts) if system_parts else None), non_system
+
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
-            response = self.client.messages.create(
-                model=self.model, max_tokens=4000, messages=messages
+            model = _require_model(self.model, "anthropic")
+            system_prompt, filtered_messages = self._split_system_messages(messages)
+            extra_kwargs = build_anthropic_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
             )
+            create_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": filtered_messages,
+                **extra_kwargs,
+            }
+            if system_prompt is not None:
+                create_kwargs["system"] = system_prompt
+            response = self.client.messages.create(**create_kwargs)
 
             latency = time.time() - start_time
-            content = response.content[0].text
+            content = _response_text(response.content)
 
             return LLMResponse(
                 content=content,
@@ -275,9 +692,11 @@ class AnthropicProvider(BaseProvider):
                     "input_tokens": response.usage.input_tokens,
                     "output_tokens": response.usage.output_tokens,
                 },
+                reasoning_content=_extract_reasoning_content(response, "anthropic"),
             )
         except Exception as e:
-            classify_and_raise_error("anthropic", e, self.api_key)
+            failure = classify_provider_error("anthropic", e, self.api_key)
+        raise failure from None
 
     def chat_with_tools(self, messages: list, tools: list) -> LLMResponse:
         """Send conversation with tool calling support."""
@@ -285,15 +704,20 @@ class AnthropicProvider(BaseProvider):
 
         start_time = time.time()
         try:
+            model = _require_model(self.model, "anthropic")
             # Convert Tool objects to Anthropic format
             anthropic_tools = [tool.to_anthropic_format() for tool in tools]
+            system_prompt, filtered_messages = self._split_system_messages(messages)
+            create_kwargs: Dict[str, Any] = {
+                "model": model,
+                "max_tokens": 4000,
+                "messages": filtered_messages,
+                "tools": anthropic_tools,
+            }
+            if system_prompt is not None:
+                create_kwargs["system"] = system_prompt
 
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=4000,
-                messages=messages,
-                tools=anthropic_tools,
-            )
+            response = self.client.messages.create(**create_kwargs)
 
             latency = time.time() - start_time
 
@@ -318,7 +742,8 @@ class AnthropicProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("anthropic", e, self.api_key)
+            failure = classify_provider_error("anthropic", e, self.api_key)
+        raise failure from None
 
 
 class OpenAIProvider(BaseProvider):
@@ -339,17 +764,104 @@ class OpenAIProvider(BaseProvider):
                 "openai package not installed. Run: pip install openai"
             )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def _query_via_responses_api(
+        self,
+        model: str,
+        input_payload: Any,
+        *,
+        max_tokens: Optional[int],
+        temperature: Optional[float],
+        reasoning_effort: Optional[str],
+        extra: dict[str, Any],
+    ) -> LLMResponse:
+        start_time = time.time()
+        effort = normalize_reasoning_effort(
+            reasoning_effort
+            if reasoning_effort is not None
+            else resolve_env_reasoning_effort()
+        )
+        req_kwargs: Dict[str, Any] = {"model": model, "input": input_payload}
+        if max_tokens is not None:
+            req_kwargs["max_output_tokens"] = max_tokens
+        if temperature is not None:
+            req_kwargs["temperature"] = float(temperature)
+        if effort is not None and "reasoning" not in extra:
+            req_kwargs["reasoning"] = {"effort": effort}
+        req_kwargs.update(extra)
+        response = self.client.responses.create(**req_kwargs)
+        latency = time.time() - start_time
+        content = getattr(response, "output_text", None)
+        if not isinstance(content, str):
+            content = _response_text(getattr(response, "output", ""))
+        usage_obj = getattr(response, "usage", None)
+        input_tokens = _token_count(
+            getattr(usage_obj, "input_tokens", getattr(usage_obj, "prompt_tokens", 0))
+        )
+        output_tokens = _token_count(
+            getattr(
+                usage_obj, "output_tokens", getattr(usage_obj, "completion_tokens", 0)
+            )
+        )
+        return LLMResponse(
+            content=content,
+            provider="openai",
+            model=self.model,
+            latency=latency,
+            usage={
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+            },
+            metadata={
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "api_surface": "responses",
+                "response_id": getattr(response, "id", None),
+            },
+            reasoning_content=_extract_reasoning_content(response, "openai"),
+        )
+
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            model = _require_model(self.model, "openai")
+            extra_raw = sanitize_provider_options(provider_options, "openai")
+            if extra_raw.pop("use_responses_api", False) and hasattr(
+                self.client, "responses"
+            ):
+                return self._query_via_responses_api(
+                    model,
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    extra=extra_raw,
+                )
+            req_kwargs = build_openai_kwargs(
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=extra_raw or None,
+                max_tokens_field="max_completion_tokens",
+                provider_name="openai",
+            )
             response = self.client.chat.completions.create(
-                model=self.model,
+                model=model,
                 messages=[{"role": "user", "content": prompt}],
-                max_completion_tokens=4000,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
+            usage = _openai_token_usage(response)
 
             return LLMResponse(
                 content=content,
@@ -357,28 +869,61 @@ class OpenAIProvider(BaseProvider):
                 model=self.model,
                 latency=latency,
                 usage={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                 },
                 metadata={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                     "finish_reason": response.choices[0].finish_reason,
                 },
+                reasoning_content=_extract_reasoning_content(response, "openai"),
             )
         except Exception as e:
-            classify_and_raise_error("openai", e, self.api_key)
+            failure = classify_provider_error("openai", e, self.api_key)
+        raise failure from None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
+            model = _require_model(self.model, "openai")
+            extra_raw = sanitize_provider_options(provider_options, "openai")
+            if extra_raw.pop("use_responses_api", False) and hasattr(
+                self.client, "responses"
+            ):
+                return self._query_via_responses_api(
+                    model,
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    extra=extra_raw,
+                )
+            req_kwargs = build_openai_kwargs(
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=extra_raw or None,
+                max_tokens_field="max_completion_tokens",
+                provider_name="openai",
+            )
             response = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_completion_tokens=4000
+                model=model, messages=messages, **req_kwargs
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
+            usage = _openai_token_usage(response)
 
             return LLMResponse(
                 content=content,
@@ -386,17 +931,19 @@ class OpenAIProvider(BaseProvider):
                 model=self.model,
                 latency=latency,
                 usage={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                 },
                 metadata={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                     "finish_reason": response.choices[0].finish_reason,
                 },
+                reasoning_content=_extract_reasoning_content(response, "openai"),
             )
         except Exception as e:
-            classify_and_raise_error("openai", e, self.api_key)
+            failure = classify_provider_error("openai", e, self.api_key)
+        raise failure from None
 
     def chat_with_tools(self, messages: list, tools: list) -> LLMResponse:
         """Send conversation with tool calling support."""
@@ -404,27 +951,22 @@ class OpenAIProvider(BaseProvider):
 
         start_time = time.time()
         try:
+            model = _require_model(self.model, "openai")
             # Convert Tool objects to OpenAI format
             openai_tools = [tool.to_openai_format() for tool in tools]
 
-            request_options = {
-                "model": self.model,
-                "messages": messages,
-                "max_completion_tokens": 4000,
-                "tools": openai_tools,
-            }
-            if self.model and self.model.startswith("gpt-5"):
-                # GPT-5 function tools on Chat Completions require reasoning to
-                # be disabled. LLMSwap can retain its provider-neutral message
-                # and tool loop while newer OpenAI-native flows use Responses.
-                request_options["reasoning_effort"] = "none"
-
-            response = self.client.chat.completions.create(**request_options)
+            response = self.client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_completion_tokens=4000,
+                tools=openai_tools,
+            )
 
             latency = time.time() - start_time
 
             # Use enhanced response to extract tool calls
             enhanced = create_enhanced_response(response, "openai")
+            usage = _openai_token_usage(response)
 
             return LLMResponse(
                 content=enhanced.content,
@@ -432,19 +974,20 @@ class OpenAIProvider(BaseProvider):
                 model=self.model,
                 latency=latency,
                 usage={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                 },
                 metadata={
-                    "prompt_tokens": response.usage.prompt_tokens,
-                    "completion_tokens": response.usage.completion_tokens,
+                    "prompt_tokens": usage["prompt_tokens"],
+                    "completion_tokens": usage["completion_tokens"],
                     "tool_calls": enhanced.tool_calls,
                     "finish_reason": enhanced.finish_reason,
                     "raw_response": response,
                 },
             )
         except Exception as e:
-            classify_and_raise_error("openai", e, self.api_key)
+            failure = classify_provider_error("openai", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
@@ -454,7 +997,7 @@ class GeminiProvider(BaseProvider):
     """Provider for Google Gemini models."""
 
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
-        super().__init__(api_key or os.getenv("GEMINI_API_KEY"), model)
+        super().__init__(api_key or resolve_provider_api_key("gemini"), model)
 
         # Validate API key before attempting to use it
         validate_api_key(self.api_key, "gemini")
@@ -479,18 +1022,30 @@ class GeminiProvider(BaseProvider):
             )
 
     def _convert_messages(self, messages: list) -> list:
-        """Convert llmswap conversation messages to google-genai contents."""
+        """Convert llmswap conversation messages to google-genai contents (excluding system)."""
+        _, contents = self._split_system_and_messages(messages)
+        return contents
+
+    @staticmethod
+    def _split_system_and_messages(messages: list) -> tuple[Optional[str], list]:
+        """Extract system instructions and convert chat messages to google-genai contents."""
+        system_parts: list[str] = []
         contents = []
         for message in messages:
             role = message.get("role", "user")
-            role = "model" if role in ("assistant", "model") else "user"
+            if role == "system":
+                content = message.get("content", "")
+                if isinstance(content, str) and content.strip():
+                    system_parts.append(content)
+                continue
+            gemini_role = "model" if role in ("assistant", "model") else "user"
             if "parts" in message:
                 parts = message["parts"]
             else:
                 content = message.get("content", "")
                 parts = content if isinstance(content, list) else [{"text": content}]
-            contents.append({"role": role, "parts": parts})
-        return contents
+            contents.append({"role": gemini_role, "parts": parts})
+        return ("\n\n".join(system_parts) if system_parts else None), contents
 
     @staticmethod
     def _usage(response) -> dict:
@@ -508,16 +1063,43 @@ class GeminiProvider(BaseProvider):
             data["output_tokens"] = data["candidates_token_count"]
         return data
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         self._initialize()
         start_time = time.time()
         try:
-            response = self.client.models.generate_content(
-                model=self.model, contents=prompt
+            client = self.client
+            if client is None:
+                raise ConfigurationError("Gemini client initialization failed")
+            model = _require_model(self.model, "gemini")
+            config_kwargs = build_gemini_config_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                types_module=self._types,
             )
+            call_kwargs: Dict[str, Any] = {"model": model, "contents": prompt}
+            if config_kwargs:
+                if self._types is not None and hasattr(
+                    self._types, "GenerateContentConfig"
+                ):
+                    call_kwargs["config"] = self._types.GenerateContentConfig(
+                        **config_kwargs
+                    )
+                else:
+                    call_kwargs["config"] = config_kwargs
+            response = client.models.generate_content(**call_kwargs)
 
             latency = time.time() - start_time
-            content = response.text
+            content = _response_text(response.text)
 
             usage_data = self._usage(response)
 
@@ -532,21 +1114,52 @@ class GeminiProvider(BaseProvider):
                     "finish_reason": getattr(response, "finish_reason", None),
                     "usage_metadata": usage_data,
                 },
+                reasoning_content=_extract_reasoning_content(response, "gemini"),
             )
         except Exception as e:
-            classify_and_raise_error("gemini", e, self.api_key)
+            failure = classify_provider_error("gemini", e, self.api_key)
+        raise failure from None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         self._initialize()
         start_time = time.time()
         try:
-            response = self.client.models.generate_content(
-                model=self.model, contents=self._convert_messages(messages)
+            client = self.client
+            if client is None:
+                raise ConfigurationError("Gemini client initialization failed")
+            model = _require_model(self.model, "gemini")
+            system_instruction, contents = self._split_system_and_messages(messages)
+            config_kwargs = build_gemini_config_kwargs(
+                system_instruction=system_instruction,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                types_module=self._types,
             )
+            kwargs: Dict[str, Any] = {"model": model, "contents": contents}
+            if config_kwargs:
+                if self._types is not None and hasattr(
+                    self._types, "GenerateContentConfig"
+                ):
+                    kwargs["config"] = self._types.GenerateContentConfig(
+                        **config_kwargs
+                    )
+                else:
+                    kwargs["config"] = config_kwargs
+            response = client.models.generate_content(**kwargs)
 
             latency = time.time() - start_time
-            content = response.text
+            content = _response_text(response.text)
 
             usage_data = self._usage(response)
 
@@ -561,9 +1174,11 @@ class GeminiProvider(BaseProvider):
                     "finish_reason": getattr(response, "finish_reason", None),
                     "usage_metadata": usage_data,
                 },
+                reasoning_content=_extract_reasoning_content(response, "gemini"),
             )
         except Exception as e:
-            classify_and_raise_error("gemini", e, self.api_key)
+            failure = classify_provider_error("gemini", e, self.api_key)
+        raise failure from None
 
     def chat_with_tools(self, messages: list, tools: list) -> LLMResponse:
         """Send conversation with tool calling support."""
@@ -572,18 +1187,27 @@ class GeminiProvider(BaseProvider):
         self._initialize()
         start_time = time.time()
         try:
-            gemini_tools = self._types.Tool(
+            client = self.client
+            types = self._types
+            if client is None or types is None:
+                raise ConfigurationError("Gemini client initialization failed")
+            model = _require_model(self.model, "gemini")
+            system_instruction, contents = self._split_system_and_messages(messages)
+            gemini_tools = types.Tool(
                 function_declarations=[tool.to_gemini_format() for tool in tools]
             )
-            config = self._types.GenerateContentConfig(
-                tools=[gemini_tools],
-                automatic_function_calling=self._types.AutomaticFunctionCallingConfig(
+            config_kwargs: Dict[str, Any] = {
+                "tools": [gemini_tools],
+                "automatic_function_calling": types.AutomaticFunctionCallingConfig(
                     disable=True
                 ),
-            )
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=self._convert_messages(messages),
+            }
+            if system_instruction is not None:
+                config_kwargs["system_instruction"] = system_instruction
+            config = types.GenerateContentConfig(**config_kwargs)
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
                 config=config,
             )
 
@@ -609,53 +1233,66 @@ class GeminiProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("gemini", e, self.api_key)
+            failure = classify_provider_error("gemini", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
 
 class OllamaProvider(BaseProvider):
-    """Provider for local Ollama models."""
+    """Provider for local Ollama models using hardened DNS-pinned HTTP transport."""
 
     def __init__(
         self, model: Optional[str] = None, url: str = "http://localhost:11434"
     ):
         super().__init__(None, model)
-        self.url = url
+        from .provider_platform.transport import (
+            HTTPTransportConfig,
+            SyncHTTPTransport,
+            validate_endpoint_url,
+        )
 
-        try:
-            import requests
+        self.url = validate_endpoint_url(url.rstrip("/"))
+        self._transport = SyncHTTPTransport(
+            HTTPTransportConfig(self.url, timeout_seconds=60.0)
+        )
 
-            self.requests = requests
-        except ImportError:
-            raise ConfigurationError(
-                "requests package not installed. Run: pip install requests"
-            )
-
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            top_level, options = build_ollama_payload_options(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             payload = {
                 "model": self.model,
                 "prompt": prompt,
                 "stream": False,
-                "options": {
-                    "temperature": 0.7,
-                    "num_predict": 4000,
-                },
+                "options": options,
+                **top_level,
             }
 
-            response = self.requests.post(
-                f"{self.url}/api/generate", json=payload, timeout=60
-            )
-            response.raise_for_status()
+            response = self._transport.request("POST", "/api/generate", json=payload)
+            if response.status_code >= 400:
+                raise ProviderError(
+                    "ollama", f"Ollama returned HTTP {response.status_code}"
+                )
             result = response.json()
 
             latency = time.time() - start_time
-            content = result.get("response", "No response generated")
+            content = _response_text(result.get("response")) or "No response generated"
 
-            # Extract usage data if available (Ollama provides token counts in response)
             usage_data = {}
             if "prompt_eval_count" in result or "eval_count" in result:
                 usage_data = {
@@ -675,35 +1312,51 @@ class OllamaProvider(BaseProvider):
                     "prompt_eval_count": result.get("prompt_eval_count"),
                     "eval_count": result.get("eval_count"),
                 },
+                reasoning_content=_extract_reasoning_content(result, "ollama"),
             )
         except Exception as e:
-            classify_and_raise_error("ollama", e, self.api_key)
+            failure = classify_provider_error("ollama", e, self.api_key)
+        raise failure from None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
-            # Convert messages to Ollama chat format
+            top_level, options = build_ollama_payload_options(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             payload = {
                 "model": self.model,
                 "messages": messages,
                 "stream": False,
-                "options": {
-                    "temperature": 0.7,
-                    "num_predict": 4000,
-                },
+                "options": options,
+                **top_level,
             }
 
-            response = self.requests.post(
-                f"{self.url}/api/chat", json=payload, timeout=60
-            )
-            response.raise_for_status()
+            response = self._transport.request("POST", "/api/chat", json=payload)
+            if response.status_code >= 400:
+                raise ProviderError(
+                    "ollama", f"Ollama returned HTTP {response.status_code}"
+                )
             result = response.json()
 
             latency = time.time() - start_time
-            content = result.get("message", {}).get("content", "No response generated")
+            content = (
+                _response_text(result.get("message", {}).get("content"))
+                or "No response generated"
+            )
 
-            # Extract usage data if available (Ollama provides token counts in response)
             usage_data = {}
             if "prompt_eval_count" in result or "eval_count" in result:
                 usage_data = {
@@ -723,16 +1376,20 @@ class OllamaProvider(BaseProvider):
                     "prompt_eval_count": result.get("prompt_eval_count"),
                     "eval_count": result.get("eval_count"),
                 },
+                reasoning_content=_extract_reasoning_content(result, "ollama"),
             )
         except Exception as e:
-            classify_and_raise_error("ollama", e, self.api_key)
+            failure = classify_provider_error("ollama", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
-        try:
-            response = self.requests.get(f"{self.url}/api/tags", timeout=5)
-            return response.status_code == 200
-        except:
-            return False
+        from .provider_registry import probe_ollama
+
+        ok, _status = probe_ollama(self.url, timeout=5.0)
+        return ok
+
+    def close(self) -> None:
+        self._transport.close()
 
 
 class GroqProvider(BaseProvider):
@@ -753,18 +1410,35 @@ class GroqProvider(BaseProvider):
                 "groq package not installed. Run: pip install groq"
             )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            model = _require_model(self.model, "groq")
+            req_kwargs = build_openai_kwargs(
+                model=model,
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="groq",
+            )
             response = self.client.chat.completions.create(
-                model=self.model,
+                model=model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
 
             return LLMResponse(
                 content=content,
@@ -789,21 +1463,40 @@ class GroqProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("groq", e, self.api_key)
+            failure = classify_provider_error("groq", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
+            model = _require_model(self.model, "groq")
+            req_kwargs = build_openai_kwargs(
+                model=model,
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="groq",
+            )
             response = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=4000, temperature=0.7
+                model=model, messages=messages, **req_kwargs
             )
 
             latency = time.time() - start_time
-            content = response.choices[0].message.content
+            content = _response_text(response.choices[0].message.content)
 
             return LLMResponse(
                 content=content,
@@ -828,7 +1521,8 @@ class GroqProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("groq", e, self.api_key)
+            failure = classify_provider_error("groq", e, self.api_key)
+        raise failure from None
 
     def chat_with_tools(self, messages: list, tools: list) -> LLMResponse:
         """Send conversation with tool calling support."""
@@ -836,11 +1530,12 @@ class GroqProvider(BaseProvider):
 
         start_time = time.time()
         try:
+            model = _require_model(self.model, "groq")
             # Convert Tool objects to OpenAI format (Groq is OpenAI-compatible)
             groq_tools = [tool.to_openai_format() for tool in tools]
 
             response = self.client.chat.completions.create(
-                model=self.model,
+                model=model,
                 messages=messages,
                 max_tokens=4000,
                 temperature=0.7,
@@ -878,7 +1573,8 @@ class GroqProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("groq", e, self.api_key)
+            failure = classify_provider_error("groq", e, self.api_key)
+        raise failure from None
 
 
 class CoherProvider(BaseProvider):
@@ -895,103 +1591,91 @@ class CoherProvider(BaseProvider):
             import cohere
 
             self.client = cohere.ClientV2(api_key=self.api_key)
+            self.UserChatMessageV2 = cohere.UserChatMessageV2
         except ImportError:
             raise ConfigurationError(
                 "cohere package not installed. Run: pip install cohere"
             )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            model = _require_model(self.model, "cohere")
+            req_kwargs = build_cohere_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+            )
             response = self.client.chat(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                model=model,
+                messages=[self.UserChatMessageV2(content=prompt)],
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
-            content = response.message.content[0].text
+            content = _response_text(response.message.content)
+            usage = _cohere_token_usage(response)
 
             return LLMResponse(
                 content=content,
                 provider="cohere",
                 model=self.model,
                 latency=latency,
-                usage={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
-                metadata={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
+                usage=usage,
+                metadata=usage.copy(),
             )
         except Exception as e:
-            classify_and_raise_error("cohere", e, self.api_key)
+            failure = classify_provider_error("cohere", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
-            response = self.client.chat(
-                model=self.model, messages=messages, max_tokens=4000, temperature=0.7
+            model = _require_model(self.model, "cohere")
+            req_kwargs = build_cohere_kwargs(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
             )
+            response = self.client.chat(model=model, messages=messages, **req_kwargs)
 
             latency = time.time() - start_time
-            content = response.message.content[0].text
+            content = _response_text(response.message.content)
+            usage = _cohere_token_usage(response)
 
             return LLMResponse(
                 content=content,
                 provider="cohere",
                 model=self.model,
                 latency=latency,
-                usage={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
-                metadata={
-                    "input_tokens": (
-                        response.usage.billed_units.input_tokens
-                        if response.usage
-                        else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.billed_units.output_tokens
-                        if response.usage
-                        else 0
-                    ),
-                },
+                usage=usage,
+                metadata=usage.copy(),
             )
         except Exception as e:
-            classify_and_raise_error("cohere", e, self.api_key)
+            failure = classify_provider_error("cohere", e, self.api_key)
+        raise failure from None
 
 
 class PerplexityProvider(BaseProvider):
@@ -1004,29 +1688,52 @@ class PerplexityProvider(BaseProvider):
                 "PERPLEXITY_API_KEY not found in environment variables"
             )
 
-        try:
-            import openai
+        from .provider_platform.compatibility import (
+            SyncOpenAICompatibleClientFacade,
+        )
+        from .provider_platform.presets import get_openai_compatible_preset
 
-            self.client = openai.OpenAI(
-                api_key=self.api_key, base_url="https://api.perplexity.ai"
-            )
-        except ImportError:
-            raise ConfigurationError(
-                "openai package not installed. Run: pip install openai"
-            )
+        self.client = SyncOpenAICompatibleClientFacade(
+            get_openai_compatible_preset("perplexity"), self.api_key
+        )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model or "",
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="perplexity",
+            )
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=4000,
-                temperature=0.7,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
             content = response.choices[0].message.content
+            metadata = {
+                "input_tokens": (response.usage.prompt_tokens if response.usage else 0),
+                "output_tokens": (
+                    response.usage.completion_tokens if response.usage else 0
+                ),
+            }
+            for field in ("citations", "search_results"):
+                if hasattr(response, field):
+                    metadata[field] = getattr(response, field)
 
             return LLMResponse(
                 content=content,
@@ -1041,31 +1748,55 @@ class PerplexityProvider(BaseProvider):
                         response.usage.completion_tokens if response.usage else 0
                     ),
                 },
-                metadata={
-                    "input_tokens": (
-                        response.usage.prompt_tokens if response.usage else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.completion_tokens if response.usage else 0
-                    ),
-                },
+                metadata=metadata,
             )
         except Exception as e:
-            classify_and_raise_error("perplexity", e, self.api_key)
+            failure = classify_provider_error("perplexity", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def close(self) -> None:
+        """Close the reusable provider transport."""
+        self.client.close()
+
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model or "",
+                max_tokens=max_tokens,
+                temperature=0.7 if temperature is None else temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="perplexity",
+            )
             response = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=4000, temperature=0.7
+                model=self.model, messages=messages, **req_kwargs
             )
 
             latency = time.time() - start_time
             content = response.choices[0].message.content
+            metadata = {
+                "input_tokens": (response.usage.prompt_tokens if response.usage else 0),
+                "output_tokens": (
+                    response.usage.completion_tokens if response.usage else 0
+                ),
+            }
+            for field in ("citations", "search_results"):
+                if hasattr(response, field):
+                    metadata[field] = getattr(response, field)
 
             return LLMResponse(
                 content=content,
@@ -1080,17 +1811,11 @@ class PerplexityProvider(BaseProvider):
                         response.usage.completion_tokens if response.usage else 0
                     ),
                 },
-                metadata={
-                    "input_tokens": (
-                        response.usage.prompt_tokens if response.usage else 0
-                    ),
-                    "output_tokens": (
-                        response.usage.completion_tokens if response.usage else 0
-                    ),
-                },
+                metadata=metadata,
             )
         except Exception as e:
-            classify_and_raise_error("perplexity", e, self.api_key)
+            failure = classify_provider_error("perplexity", e, self.api_key)
+        raise failure from None
 
 
 class WatsonxProvider(BaseProvider):
@@ -1100,12 +1825,14 @@ class WatsonxProvider(BaseProvider):
         self,
         api_key: str,
         model: Optional[str] = None,
-        project_id: str = None,
+        project_id: Optional[str] = None,
         url: str = "https://eu-de.ml.cloud.ibm.com",
     ):
         super().__init__(api_key, model)
         self.project_id = project_id
-        self.url = url
+        from .provider_platform.transport import validate_endpoint_url
+
+        self.url = validate_endpoint_url(url)
 
         # Check Python version - watsonx requires 3.10+
         import sys
@@ -1117,9 +1844,9 @@ class WatsonxProvider(BaseProvider):
             )
 
         try:
+            from ibm_watsonx_ai import APIClient
             from ibm_watsonx_ai.foundation_models import ModelInference
             from ibm_watsonx_ai.metanames import GenTextParamsMetaNames as GenParams
-            from ibm_watsonx_ai import APIClient
 
             self.Model = ModelInference
             self.GenParams = GenParams
@@ -1129,37 +1856,52 @@ class WatsonxProvider(BaseProvider):
                 "ibm-watsonx-ai package not installed. Run: pip install 'llmswap[watsonx]'"
             )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            configured_model = _require_model(self.model, "watsonx")
             # Set up credentials
             credentials = {"url": self.url, "apikey": self.api_key}
+            extra = sanitize_provider_options(provider_options, "watsonx")
 
             # Configure generation parameters
             parameters = {
                 self.GenParams.DECODING_METHOD: "greedy",
-                self.GenParams.MAX_NEW_TOKENS: 2000,
+                self.GenParams.MAX_NEW_TOKENS: (
+                    max_tokens if max_tokens is not None else 2000
+                ),
                 self.GenParams.MIN_NEW_TOKENS: 1,
-                self.GenParams.TEMPERATURE: 0.7,
+                self.GenParams.TEMPERATURE: (
+                    0.7 if temperature is None else float(temperature)
+                ),
                 self.GenParams.TOP_P: 1,
                 self.GenParams.STOP_SEQUENCES: [],
             }
+            parameters.update(extra)
 
             # Initialize model
             model = self.Model(
-                model_id=self.model,
+                model_id=configured_model,
                 credentials=credentials,
                 params=parameters,
                 project_id=self.project_id,
             )
 
             # Generate text
-            response_text = model.generate_text(prompt=prompt)
+            response_text = _response_text(model.generate_text(prompt=prompt))
 
             latency = time.time() - start_time
 
             # Extract usage data if available (watsonx provides token counts)
-            usage_data = {}
+            usage_data: dict[str, int] = {}
             # Note: generate_text() returns just the text, not detailed usage info
 
             return LLMResponse(
@@ -1175,12 +1917,14 @@ class WatsonxProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("watsonx", e, self.api_key)
+            failure = classify_provider_error("watsonx", e, self.api_key)
+        raise failure from None
 
     def chat(self, messages: list) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
+            configured_model = _require_model(self.model, "watsonx")
             # Convert messages to a single prompt for watsonx
             conversation_prompt = ""
             for msg in messages:
@@ -1202,19 +1946,21 @@ class WatsonxProvider(BaseProvider):
 
             # Initialize model
             model = self.Model(
-                model_id=self.model,
+                model_id=configured_model,
                 credentials=credentials,
                 params=parameters,
                 project_id=self.project_id,
             )
 
             # Generate text
-            response_text = model.generate_text(prompt=conversation_prompt)
+            response_text = _response_text(
+                model.generate_text(prompt=conversation_prompt)
+            )
 
             latency = time.time() - start_time
 
             # Extract usage data if available (watsonx provides token counts)
-            usage_data = {}
+            usage_data: dict[str, int] = {}
             # Note: generate_text() returns just the text, not detailed usage info
 
             return LLMResponse(
@@ -1230,7 +1976,8 @@ class WatsonxProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("watsonx", e, self.api_key)
+            failure = classify_provider_error("watsonx", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None and self.project_id is not None
@@ -1249,24 +1996,41 @@ class XAIProvider(BaseProvider):
                 "Set one of these environment variables with your X.AI API key."
             )
 
-        try:
-            import openai
+        from .provider_platform.compatibility import (
+            SyncOpenAICompatibleClientFacade,
+        )
+        from .provider_platform.presets import get_openai_compatible_preset
 
-            self.client = openai.OpenAI(
-                api_key=self.api_key, base_url="https://api.x.ai/v1", timeout=20.0
-            )
-        except ImportError:
-            raise ConfigurationError(
-                "openai package not installed. Run: pip install openai"
-            )
+        self.client = SyncOpenAICompatibleClientFacade(
+            get_openai_compatible_preset("xai"),
+            self.api_key,
+            timeout_seconds=60.0,
+        )
 
-    def query(self, prompt: str) -> LLMResponse:
+    def query(
+        self,
+        prompt: str,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model or "",
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                max_tokens_field="max_tokens",
+                provider_name="xai",
+            )
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=1000,
+                **req_kwargs,
             )
 
             latency = time.time() - start_time
@@ -1284,16 +2048,36 @@ class XAIProvider(BaseProvider):
                     ),
                 },
                 metadata={},
+                reasoning_content=_extract_reasoning_content(response, "xai"),
             )
         except Exception as e:
-            classify_and_raise_error("xai", e, self.api_key)
+            failure = classify_provider_error("xai", e, self.api_key)
+        raise failure from None
 
-    def chat(self, messages: list) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
+    ) -> LLMResponse:
         """Send conversation with full message history."""
         start_time = time.time()
         try:
+            req_kwargs = build_openai_kwargs(
+                model=self.model or "",
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                provider_options=provider_options,
+                default_max_tokens=1000,
+                max_tokens_field="max_tokens",
+                provider_name="xai",
+            )
             response = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=1000
+                model=self.model, messages=messages, **req_kwargs
             )
 
             latency = time.time() - start_time
@@ -1311,9 +2095,11 @@ class XAIProvider(BaseProvider):
                     ),
                 },
                 metadata={},
+                reasoning_content=_extract_reasoning_content(response, "xai"),
             )
         except Exception as e:
-            classify_and_raise_error("xai", e, self.api_key)
+            failure = classify_provider_error("xai", e, self.api_key)
+        raise failure from None
 
     def chat_with_tools(self, messages: list, tools: list) -> LLMResponse:
         """Send conversation with tool calling support."""
@@ -1351,14 +2137,25 @@ class XAIProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("xai", e, self.api_key)
+            failure = classify_provider_error("xai", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
 
+    def close(self) -> None:
+        """Close the reusable provider transport."""
+        self.client.close()
+
 
 class SarvamProvider(BaseProvider):
     """Provider for Sarvam AI models."""
+
+    MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+    REQUEST_TIMEOUT_SECONDS = 60.0
+    CONNECT_TIMEOUT_SECONDS = 10.0
+    READ_TIMEOUT_SECONDS = 10.0
+    MAX_CONCURRENT_WORKERS = 4
 
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         super().__init__(api_key or os.getenv("SARVAM_API_KEY"), model)
@@ -1367,6 +2164,21 @@ class SarvamProvider(BaseProvider):
         validate_api_key(self.api_key, "sarvam")
 
         self.base_url = "https://api.sarvam.ai/v1"
+        self._worker_slots = threading.BoundedSemaphore(self.MAX_CONCURRENT_WORKERS)
+        from .provider_platform.transport import HTTPTransportConfig, SyncHTTPTransport
+
+        self._transport = SyncHTTPTransport(
+            HTTPTransportConfig(
+                self.base_url,
+                timeout_seconds=float(self.REQUEST_TIMEOUT_SECONDS),
+                connect_timeout_seconds=float(self.CONNECT_TIMEOUT_SECONDS),
+                max_response_bytes=int(self.MAX_RESPONSE_BYTES),
+            ),
+            sensitive_values=(str(self.api_key or ""),),
+        )
+
+    def close(self) -> None:
+        self._transport.close()
 
     def query(self, prompt: str, **kwargs) -> LLMResponse:
         """Query Sarvam AI models.
@@ -1380,12 +2192,9 @@ class SarvamProvider(BaseProvider):
         start_time = time.time()
 
         try:
-            import requests
-
-            # Determine endpoint based on model
             if self.model in ["mayura", "sarvam-translate"]:
-                # Translation models
-                endpoint = f"{self.base_url}/translate"
+                path = "/translate"
+                endpoint = f"{self.base_url}{path}"
                 payload = {
                     "input": prompt,
                     "source_language_code": kwargs.get("source_language", "en-IN"),
@@ -1394,42 +2203,46 @@ class SarvamProvider(BaseProvider):
                     "enable_preprocessing": kwargs.get("enable_preprocessing", True),
                 }
             else:
-                # Chat model (Sarvam-30B / Sarvam-105B)
-                endpoint = f"{self.base_url}/chat/completions"
+                path = "/chat/completions"
+                endpoint = f"{self.base_url}{path}"
+                effort = normalize_reasoning_effort(
+                    kwargs.get("reasoning_effort")
+                    if kwargs.get("reasoning_effort") is not None
+                    else resolve_env_reasoning_effort()
+                )
+                extra = sanitize_provider_options(
+                    kwargs.get("provider_options"), "sarvam"
+                )
                 payload = {
                     "model": self.model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": kwargs.get("max_tokens", 4000),
-                    # Thinking is opt-in so it cannot consume the output budget
-                    # and leave the customer with empty visible content.
-                    "reasoning_effort": kwargs.get("reasoning_effort"),
+                    "max_tokens": kwargs.get("max_tokens") or 4000,
                 }
+                if kwargs.get("temperature") is not None:
+                    payload["temperature"] = float(kwargs["temperature"])
+                if effort is not None and "reasoning_effort" not in extra:
+                    payload["reasoning_effort"] = effort
+                payload.update(extra)
 
             headers = {
-                "api-subscription-key": self.api_key,
+                "api-subscription-key": str(self.api_key or ""),
                 "Content-Type": "application/json",
             }
 
-            response = requests.post(endpoint, json=payload, headers=headers)
-            response.raise_for_status()
-
+            result = self._post_json(path, payload, headers)
             latency = time.time() - start_time
-            result = response.json()
 
-            # Extract content based on model type
             if self.model in ["mayura", "sarvam-translate"]:
-                content = result.get("translated_text", "")
+                content = _response_text(result.get("translated_text"))
             else:
-                content = (
-                    result.get("choices", [{}])[0].get("message", {}).get("content", "")
+                content = _response_text(
+                    result.get("choices", [{}])[0].get("message", {}).get("content")
                 )
-                if not isinstance(content, str) or not content.strip():
-                    raise ProviderError("sarvam", "Provider returned an empty response")
+            if not content.strip():
+                raise ProviderError("sarvam", "Provider returned an empty response")
 
-            # Extract usage info if available
-            usage = {}
-            if "usage" in result:
-                usage = result["usage"]
+            raw_usage = result.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
 
             return LLMResponse(
                 content=content,
@@ -1447,45 +2260,53 @@ class SarvamProvider(BaseProvider):
                 },
             )
         except Exception as e:
-            classify_and_raise_error("sarvam", e, self.api_key)
+            failure = classify_provider_error("sarvam", e, self.api_key)
+        raise failure from None
 
     def chat(self, messages: list, **kwargs) -> LLMResponse:
         """Send conversation with full message history (for chat models only)."""
         start_time = time.time()
 
         try:
-            import requests
-
             if self.model in ["mayura", "sarvam-translate"]:
                 raise ProviderError(
                     "sarvam", "Translation models do not support chat method"
                 )
 
-            endpoint = f"{self.base_url}/chat/completions"
+            path = "/chat/completions"
+            endpoint = f"{self.base_url}{path}"
+            effort = normalize_reasoning_effort(
+                kwargs.get("reasoning_effort")
+                if kwargs.get("reasoning_effort") is not None
+                else resolve_env_reasoning_effort()
+            )
+            extra = sanitize_provider_options(kwargs.get("provider_options"), "sarvam")
             payload = {
                 "model": self.model,
                 "messages": messages,
-                "max_tokens": kwargs.get("max_tokens", 4000),
-                "reasoning_effort": kwargs.get("reasoning_effort"),
+                "max_tokens": kwargs.get("max_tokens") or 4000,
             }
+            if kwargs.get("temperature") is not None:
+                payload["temperature"] = float(kwargs["temperature"])
+            if effort is not None and "reasoning_effort" not in extra:
+                payload["reasoning_effort"] = effort
+            payload.update(extra)
 
             headers = {
-                "api-subscription-key": self.api_key,
+                "api-subscription-key": str(self.api_key or ""),
                 "Content-Type": "application/json",
             }
 
-            response = requests.post(endpoint, json=payload, headers=headers)
-            response.raise_for_status()
-
+            result = self._post_json(path, payload, headers)
             latency = time.time() - start_time
-            result = response.json()
 
-            content = (
-                result.get("choices", [{}])[0].get("message", {}).get("content", "")
+            content = _response_text(
+                result.get("choices", [{}])[0].get("message", {}).get("content")
             )
-            if not isinstance(content, str) or not content.strip():
+            if not content.strip():
                 raise ProviderError("sarvam", "Provider returned an empty response")
-            usage = result.get("usage", {})
+            raw_usage = result.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
 
             return LLMResponse(
                 content=content,
@@ -1496,7 +2317,64 @@ class SarvamProvider(BaseProvider):
                 metadata={"endpoint": endpoint, "model_type": "chat"},
             )
         except Exception as e:
-            classify_and_raise_error("sarvam", e, self.api_key)
+            failure = classify_provider_error("sarvam", e, self.api_key)
+        raise failure from None
 
     def is_available(self) -> bool:
         return self.api_key is not None
+
+    def _post_json(self, path: str, payload: dict, headers: dict) -> dict:
+        """Run one bounded HTTP exchange through the hardened DNS-pinned transport."""
+        from .provider_platform.transport import (
+            ResponseTooLargeError,
+            TransportTimeoutError,
+        )
+
+        total_timeout = float(self.REQUEST_TIMEOUT_SECONDS)
+        if total_timeout <= 0:
+            raise ValueError("REQUEST_TIMEOUT_SECONDS must be greater than zero")
+
+        if not self._worker_slots.acquire(blocking=False):
+            raise ProviderError(
+                "sarvam",
+                "Request worker capacity is exhausted; wait for timed-out requests to finish",
+                error_type="capacity",
+            )
+        if not _SARVAM_GLOBAL_WORKER_SLOTS.acquire(blocking=False):
+            self._worker_slots.release()
+            raise ProviderError(
+                "sarvam",
+                "Global Sarvam request capacity is exhausted; retry later",
+                error_type="capacity",
+            )
+        try:
+            response = self._transport.request(
+                "POST",
+                path,
+                headers=headers,
+                json=payload,
+            )
+            if response.status_code >= 400:
+                raise ProviderError(
+                    "sarvam", f"Sarvam returned HTTP {response.status_code}"
+                )
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ProviderError(
+                    "sarvam", "Provider returned an invalid JSON object"
+                )
+            return result
+        except TransportTimeoutError as error:
+            raise TimeoutError(
+                "sarvam", f"Request exceeded the {total_timeout:g}s total deadline"
+            ) from error
+        except ResponseTooLargeError as error:
+            raise ProviderError(
+                "sarvam", "Provider response exceeded 10 MiB"
+            ) from error
+        finally:
+            _SARVAM_GLOBAL_WORKER_SLOTS.release()
+            self._worker_slots.release()
+
+
+CohereProvider = CoherProvider

@@ -1,0 +1,16 @@
+config_version: 1
+provider:
+  default: gemini
+  fallback_order:
+    - gemini
+    - groq
+  models:
+    gemini: customer-v56-gemini
+    groq: customer-v56-groq
+output:
+  permissions: "600"
+performance:
+  analytics:
+    enabled: true
+security:
+  secure_storage: true

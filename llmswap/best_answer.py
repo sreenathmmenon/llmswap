@@ -2,17 +2,20 @@
 
 import json
 import os
+import queue
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
-from dotenv import load_dotenv
-
+from .environment import load_customer_env as load_customer_env
 from .exceptions import BestAnswerError, CrossProviderSharingError
-from .provider_registry import PROVIDER_SPECS, get_provider_names
-from .security import safe_error_string
+from .provider_registry import (
+    PROVIDER_SPECS,
+    get_provider_names,
+    resolve_provider_api_key,
+)
+from .security import DataPolicy, safe_error_string
 
 
 @dataclass(frozen=True)
@@ -63,12 +66,96 @@ class BestAnswerResult:
 
 TargetInput = Union[str, ModelTarget, Sequence[str]]
 
+_DEFAULT_TOTAL_TIMEOUT_SECONDS = 120.0
+_MAX_TOTAL_TIMEOUT_SECONDS = 600.0
+# Candidate and judge calls may execute provider code that does not cooperate
+# with cancellation.  Daemon workers let the API honour its deadline while a
+# global slot limit prevents timed-out calls from creating unbounded work.
+_MAX_PROVIDER_WORKERS = 16
+_PROVIDER_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_PROVIDER_WORKERS)
 
-def load_customer_env() -> None:
-    """Load conventional env files without overriding exported credentials."""
-    for env_file in dict.fromkeys([Path.cwd() / ".env", Path.home() / ".env"]):
-        if env_file.is_file():
-            load_dotenv(env_file, override=False)
+
+def _validated_timeout(value: float) -> float:
+    timeout = float(value)
+    if not 0 < timeout <= _MAX_TOTAL_TIMEOUT_SECONDS:
+        raise BestAnswerError(
+            "total_timeout_seconds must be greater than zero and at most 600"
+        )
+    return timeout
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BestAnswerError("Best Answer exceeded its total deadline")
+    return remaining
+
+
+def _run_provider_work(
+    calls: Sequence[Callable[[], Any]],
+    *,
+    deadline: float,
+) -> List[Any]:
+    """Run provider calls within one wall-clock budget.
+
+    Provider SDKs are not guaranteed to accept cooperative cancellation.  We
+    therefore use daemon workers and reserve all required global capacity
+    before dispatch.  A timed-out worker keeps its slot until it really exits,
+    which bounds abandoned work and makes overload fail closed.
+    """
+
+    if not calls:
+        return []
+    reserved = 0
+    for _ in calls:
+        if not _PROVIDER_WORKER_SLOTS.acquire(blocking=False):
+            for _unused in range(reserved):
+                _PROVIDER_WORKER_SLOTS.release()
+            raise BestAnswerError(
+                "Best Answer provider capacity is exhausted; try again after "
+                "in-flight requests finish"
+            )
+        reserved += 1
+
+    outcomes: queue.Queue[tuple[int, bool, Any]] = queue.Queue(maxsize=len(calls))
+
+    def invoke(index: int, call: Callable[[], Any]) -> None:
+        try:
+            outcomes.put((index, True, call()))
+        except BaseException as error:  # worker must always report and release
+            outcomes.put((index, False, error))
+        finally:
+            _PROVIDER_WORKER_SLOTS.release()
+
+    started = 0
+    try:
+        for index, call in enumerate(calls):
+            thread = threading.Thread(
+                target=invoke,
+                args=(index, call),
+                name="llmswap-best-answer-provider",
+                daemon=True,
+            )
+            thread.start()
+            started += 1
+    except BaseException:
+        # Slots belonging to workers already started are released by workers.
+        for _unused in range(len(calls) - started):
+            _PROVIDER_WORKER_SLOTS.release()
+        raise
+
+    results: List[Any] = [None] * len(calls)
+    for _ in calls:
+        try:
+            index, succeeded, value = outcomes.get(timeout=_remaining(deadline))
+        except queue.Empty:
+            raise BestAnswerError("Best Answer exceeded its total deadline") from None
+        if not succeeded:
+            if isinstance(value, Exception):
+                raise value
+            raise BestAnswerError("Best Answer provider execution was interrupted")
+        results[index] = value
+    return results
 
 
 def parse_target(target: TargetInput) -> ModelTarget:
@@ -79,7 +166,7 @@ def parse_target(target: TargetInput) -> ModelTarget:
         if ":" not in target:
             raise BestAnswerError(
                 f"Invalid model target '{target}'. Use provider:model, "
-                "for example openai:gpt-5.6."
+                "for example openai:gpt-6-sol."
             )
         provider, model = target.split(":", 1)
         parsed = ModelTarget(provider.strip().lower(), model.strip())
@@ -103,7 +190,7 @@ def _credentials_configured(provider: str) -> bool:
     spec = PROVIDER_SPECS[provider]
     if not spec.env_key:
         return False
-    if not os.getenv(spec.env_key):
+    if not resolve_provider_api_key(provider):
         return False
     return provider != "watsonx" or bool(os.getenv("WATSONX_PROJECT_ID"))
 
@@ -207,8 +294,13 @@ def synthesize_best_answer(
     allow_cross_provider_sharing: bool = False,
     client_factory: Optional[Callable[..., Any]] = None,
     started: Optional[float] = None,
+    total_timeout_seconds: float = _DEFAULT_TOTAL_TIMEOUT_SECONDS,
+    _deadline: Optional[float] = None,
 ) -> BestAnswerResult:
     """Synthesize candidate answers that have already been generated."""
+    timeout = _validated_timeout(total_timeout_seconds)
+    deadline = _deadline or (time.monotonic() + timeout)
+    _remaining(deadline)
     if not prompt or not prompt.strip():
         raise BestAnswerError("Prompt cannot be empty")
     if not 2 <= len(candidates) <= 5:
@@ -255,31 +347,49 @@ def synthesize_best_answer(
         client_factory = LLMClient
 
     synthesis_started = started if started is not None else time.time()
-    try:
-        if judge_target == primary:
-            judge_client = primary_client
-        else:
-            judge_client = client_factory(
-                provider=judge_target.provider,
-                model=judge_target.model,
-                fallback=False,
-                cache_enabled=False,
-                workspace_enabled=False,
+
+    def query_judge() -> Any:
+        judge_client = primary_client
+        owns_judge_client = False
+        try:
+            _remaining(deadline)
+            if judge_target != primary:
+                judge_client = client_factory(
+                    provider=judge_target.provider,
+                    model=judge_target.model,
+                    fallback=False,
+                    cache_enabled=False,
+                    workspace_enabled=False,
+                )
+                owns_judge_client = True
+            _remaining(deadline)
+            response = judge_client.query(
+                _synthesis_prompt(prompt, successful), cache_bypass=True
             )
-        judge_response = judge_client.query(
-            _synthesis_prompt(prompt, successful), cache_bypass=True
-        )
-        if (
-            not isinstance(judge_response.content, str)
-            or not judge_response.content.strip()
-        ):
-            raise BestAnswerError("The judge model returned an empty response")
+            if not isinstance(response.content, str) or not response.content.strip():
+                raise BestAnswerError("The judge model returned an empty response")
+            return response
+        finally:
+            if owns_judge_client:
+                close = getattr(judge_client, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+    judge_failure: Optional[str] = None
+    try:
+        judge_response = _run_provider_work([query_judge], deadline=deadline)[0]
     except BestAnswerError:
         raise
     except Exception as error:
-        raise BestAnswerError(
-            f"The judge model could not synthesize the answer: {safe_error_string(error)}"
-        ) from error
+        judge_failure = (
+            "The judge model could not synthesize the answer: "
+            f"{safe_error_string(error)}"
+        )
+    if judge_failure is not None:
+        raise BestAnswerError(judge_failure) from None
 
     try:
         synthesis = _extract_json_object(judge_response.content)
@@ -327,12 +437,18 @@ def generate_best_answer(
     candidate_count: int = 3,
     allow_cross_provider_sharing: bool = False,
     client_factory: Optional[Callable[..., Any]] = None,
+    total_timeout_seconds: float = _DEFAULT_TOTAL_TIMEOUT_SECONDS,
 ) -> BestAnswerResult:
     """Generate independent candidates and synthesize one cross-checked answer."""
+    timeout = _validated_timeout(total_timeout_seconds)
+    deadline = time.monotonic() + timeout
     if not prompt or not prompt.strip():
         raise BestAnswerError("Prompt cannot be empty")
     if not 2 <= candidate_count <= 5:
         raise BestAnswerError("candidate_count must be between 2 and 5")
+
+    policy = getattr(primary_client, "data_policy", None) or DataPolicy()
+    prompt = policy.protect(prompt, destination="best_answer candidates").text
 
     primary = ModelTarget(
         _canonical_provider(primary_client.get_current_provider()),
@@ -363,13 +479,22 @@ def generate_best_answer(
         client_factory = LLMClient
 
     started = time.time()
+    primary_query_lock = threading.Lock()
 
     def query_candidate(index: int, target: ModelTarget) -> CandidateAnswer:
         label = chr(ord("A") + index)
         call_started = time.time()
+        owns_client = False
+        client = primary_client
         try:
+            _remaining(deadline)
             if target == primary:
-                client = primary_client
+                # Some SDK clients are not safe for concurrent use. Repeated
+                # same-model drafts remain separate model calls, serialized only
+                # at the transport boundary.
+                with primary_query_lock:
+                    _remaining(deadline)
+                    response = client.query(prompt, cache_bypass=True)
             else:
                 client = client_factory(
                     provider=target.provider,
@@ -378,7 +503,9 @@ def generate_best_answer(
                     cache_enabled=False,
                     workspace_enabled=False,
                 )
-            response = client.query(prompt, cache_bypass=True)
+                owns_client = True
+                _remaining(deadline)
+                response = client.query(prompt, cache_bypass=True)
             if not isinstance(response.content, str) or not response.content.strip():
                 raise BestAnswerError("Provider returned an empty response")
             return CandidateAnswer(
@@ -399,17 +526,20 @@ def generate_best_answer(
                 usage=_normalized_usage(None),
                 error=safe_error_string(error),
             )
+        finally:
+            if owns_client:
+                close = getattr(client, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
-    candidates: List[Optional[CandidateAnswer]] = [None] * len(targets)
-    with ThreadPoolExecutor(max_workers=len(targets)) as executor:
-        futures = {
-            executor.submit(query_candidate, index, target): index
-            for index, target in enumerate(targets)
-        }
-        for future in as_completed(futures):
-            candidates[futures[future]] = future.result()
-
-    complete_candidates = [candidate for candidate in candidates if candidate]
+    calls = [
+        lambda index=index, target=target: query_candidate(index, target)
+        for index, target in enumerate(targets)
+    ]
+    complete_candidates = _run_provider_work(calls, deadline=deadline)
     successful = [candidate for candidate in complete_candidates if not candidate.error]
     if len(successful) < 2:
         failures = "; ".join(
@@ -430,4 +560,6 @@ def generate_best_answer(
         allow_cross_provider_sharing=allow_cross_provider_sharing,
         client_factory=client_factory,
         started=started,
+        total_timeout_seconds=timeout,
+        _deadline=deadline,
     )

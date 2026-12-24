@@ -4,10 +4,10 @@ MCP Protocol Implementation (JSON-RPC 2.0)
 Handles MCP message formatting and parsing according to the Model Context Protocol specification.
 """
 
-from typing import Dict, List, Any, Optional
-from dataclasses import dataclass
 import json
 import uuid
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
 
 @dataclass
@@ -21,7 +21,10 @@ class JSONRPCRequest:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization"""
-        request = {"jsonrpc": self.jsonrpc, "method": self.method}
+        request: Dict[str, Any] = {
+            "jsonrpc": self.jsonrpc,
+            "method": self.method,
+        }
 
         if self.params is not None:
             request["params"] = self.params
@@ -118,9 +121,10 @@ class MCPProtocol:
         return MCPProtocol.create_notification(method="notifications/initialized")
 
     @staticmethod
-    def list_tools() -> JSONRPCRequest:
+    def list_tools(cursor: Optional[str] = None) -> JSONRPCRequest:
         """Create list_tools request"""
-        return MCPProtocol.create_request(method="tools/list")
+        params = {"cursor": cursor} if cursor is not None else None
+        return MCPProtocol.create_request(method="tools/list", params=params)
 
     @staticmethod
     def call_tool(tool_name: str, arguments: Dict[str, Any]) -> JSONRPCRequest:
@@ -149,7 +153,7 @@ class MCPProtocol:
         prompt_name: str, arguments: Optional[Dict[str, Any]] = None
     ) -> JSONRPCRequest:
         """Create get_prompt request"""
-        params = {"name": prompt_name}
+        params: Dict[str, Any] = {"name": prompt_name}
         if arguments:
             params["arguments"] = arguments
 

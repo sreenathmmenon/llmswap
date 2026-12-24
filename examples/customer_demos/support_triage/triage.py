@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 
 import llmswap
-from dotenv import load_dotenv
 from llmswap import LLMClient
-
+from llmswap.environment import load_customer_env
+from llmswap.private_storage import atomic_write_text, ensure_private_dir
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -20,7 +20,7 @@ def parse_json_array(text: str) -> list:
 
 
 def main() -> None:
-    load_dotenv(Path.home() / ".env", override=False)
+    load_customer_env()
     tickets = json.loads((PROJECT_DIR / "tickets.json").read_text())
     prompt = f"""
 You are a support operations lead. Triage these customer tickets:
@@ -31,15 +31,15 @@ priority (Critical, High, Medium, or Low), sentiment, and one next_action.
 Preserve every ticket_id and do not add tickets.
 """.strip()
 
-    client = LLMClient(
+    with LLMClient(
         provider="openai",
         model="gpt-5.6",
         fallback=False,
         cache_enabled=True,
         workspace_enabled=False,
-    )
-    first = client.query(prompt)
-    cached = client.query(prompt)
+    ) as client:
+        first = client.query(prompt)
+        cached = client.query(prompt)
     report = {
         "llmswap_version": llmswap.__version__,
         "provider": first.provider,
@@ -50,8 +50,8 @@ Preserve every ticket_id and do not add tickets.
     }
 
     output = PROJECT_DIR / "outputs" / "triage_report.json"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\n")
+    ensure_private_dir(output.parent)
+    atomic_write_text(output, json.dumps(report, indent=2) + "\n")
 
     print(f"LLMSwap {llmswap.__version__} | {first.provider} | {first.model}")
     for item in report["triage"]:

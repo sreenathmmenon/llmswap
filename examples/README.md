@@ -4,6 +4,20 @@ Runnable examples for learning the SDK and validating LLMSwap as a real
 customer. Run commands from the repository root with the same Python environment
 where LLMSwap is installed.
 
+## v6 secure routed request (unreleased)
+
+```bash
+python examples/v6_secure_routing.py
+
+llmswap run \
+  "Triage an EU checkout outage after a payment rollout" \
+  --schema examples/v6_ticket.schema.json \
+  --explain-route
+```
+
+This path selects an eligible configured provider, applies the balanced outbound
+data policy, validates the JSON result, and reports the route used.
+
 ```bash
 python -m pip install -e ".[web]"
 llmswap doctor
@@ -44,8 +58,8 @@ complete workflows with sample input data:
 
 ### Support triage
 
-Reads support tickets, sends each ticket to LLMSwap, parses the structured
-response, and writes a triage report.
+Reads a batch of support tickets, sends the batch to LLMSwap in one request,
+parses the structured response, and writes a private triage report.
 
 ```bash
 python examples/customer_demos/support_triage/triage.py
@@ -69,7 +83,9 @@ python examples/customer_demos/mcp_account_agent/account_agent.py
 ```
 
 This example requires Node.js/npm because it launches
-`@modelcontextprotocol/server-filesystem` with `npx`.
+the pinned `@modelcontextprotocol/server-filesystem@2026.7.10` package with
+`npx`. Its Execution Guard policy allows only explicitly named canonical
+read-only filesystem tools and denies write, edit, move, and create operations.
 
 See [`customer_demos/README.md`](customer_demos/README.md) for each input,
 output artifact, and individual run command.
@@ -80,7 +96,7 @@ output artifact, and individual run command.
 python examples/basic_usage.py
 python examples/basic/simple_query.py
 python examples/basic/provider_switching.py
-python examples/basic/streaming.py
+python examples/basic/streaming.py  # async Anthropic streaming example
 ```
 
 Other focused scripts:
@@ -92,9 +108,9 @@ Other focused scripts:
 - [`debug_helper.py`](debug_helper.py): error analysis
 - [`log_analyzer.py`](log_analyzer.py): operational log analysis
 - [`provider_comparison.py`](provider_comparison.py): compare configured providers
-- [`smart_cost_optimizer.py`](smart_cost_optimizer.py): cost-routing example
-- [`latest_models_aug_2026.py`](latest_models_aug_2026.py): audited 5.7.0 defaults
-- [`gemini_3_multimodal.py`](gemini_3_multimodal.py): Gemini multimodal flow
+- [`smart_cost_optimizer.py`](smart_cost_optimizer.py): measured cache-reuse example
+- [`latest_models_aug_2026.py`](latest_models_aug_2026.py): audited v6 defaults
+- [`gemini_3_multimodal.py`](gemini_3_multimodal.py): current Gemini text workflows (historical filename)
 - [`pdf_qa_basic.py`](pdf_qa_basic.py): PDF question answering
 - [`enterprise_contract_analyzer.py`](enterprise_contract_analyzer.py): contract analysis workflow
 

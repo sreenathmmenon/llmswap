@@ -9,17 +9,14 @@ Licensed under the MIT License
 """
 
 # Check if Flask is available
-try:
-    import flask
-    import flask_cors
+from importlib.util import find_spec
 
-    WEB_AVAILABLE = True
-except ImportError:
-    WEB_AVAILABLE = False
+WEB_AVAILABLE = find_spec("flask") is not None
 
 __all__ = ["WEB_AVAILABLE"]
 
 if WEB_AVAILABLE:
-    from .app import create_app, start_server
+    from .app import create_app as create_app
+    from .app import start_server as start_server
 
     __all__.extend(["create_app", "start_server"])

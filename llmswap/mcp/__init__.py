@@ -1,8 +1,12 @@
 """
 MCP (Model Context Protocol) Client Implementation
 
-Universal MCP client supporting stdio, SSE, and HTTP transports.
-Connects to any MCP server and enables LLMs to use external tools.
+Bounded MCP client with a verified stdio transport and legacy HTTP/SSE support.
+
+The stdio path is the production-validated v6 integration. The HTTP and SSE
+transports implement the repository's legacy request/response protocol; they
+are experimental compatibility surfaces, not MCP Streamable HTTP clients, and
+must not be assumed compatible with every remote MCP server.
 
 Usage:
     from llmswap.mcp import MCPClient
@@ -20,36 +24,55 @@ Usage:
 """
 
 from .client import MCPClient
-from .connection_pool import ConnectionPool, ConnectionPoolMetrics
-from .circuit_breaker import CircuitBreaker, CircuitState
 from .exceptions import (
-    MCPError,
-    MCPConnectionError,
-    MCPTimeoutError,
     MCPAuthenticationError,
-    MCPTransportError,
-    MCPServerError,
-    MCPToolExecutionError,
+    MCPConnectionError,
+    MCPError,
+    MCPExecutionLimitError,
     MCPProtocolError,
+    MCPServerError,
+    MCPTimeoutError,
+    MCPToolDeniedError,
+    MCPToolExecutionError,
+    MCPToolResultSchemaError,
+    MCPToolSchemaError,
+    MCPTransportError,
 )
+from .sandbox import PreparedSandbox, SandboxPolicy, prepare_sandbox
 
 __all__ = [
-    # Core client
-    "MCPClient",
-    # Connection management
-    "ConnectionPool",
-    "ConnectionPoolMetrics",
-    "CircuitBreaker",
-    "CircuitState",
-    # Exceptions
-    "MCPError",
-    "MCPConnectionError",
-    "MCPTimeoutError",
+    "GuardedMCPSession",
     "MCPAuthenticationError",
-    "MCPTransportError",
-    "MCPServerError",
-    "MCPToolExecutionError",
+    "MCPClient",
+    "MCPConnectionError",
+    "MCPError",
+    "MCPExecutionLimitError",
     "MCPProtocolError",
+    "MCPServerError",
+    "MCPTimeoutError",
+    "MCPToolDeniedError",
+    "MCPToolExecutionError",
+    "MCPToolResultSchemaError",
+    "MCPToolSchemaError",
+    "MCPTransportError",
+    "PreparedSandbox",
+    "SandboxPolicy",
+    "connect_streamable_http",
+    "guard_mcp_session",
+    "prepare_sandbox",
 ]
 
-__version__ = "0.2.0"
+
+def __getattr__(name: str):
+    if name in {"GuardedMCPSession", "guard_mcp_session"}:
+        from . import guard
+
+        return getattr(guard, name)
+    if name == "connect_streamable_http":
+        from .streamable_http import connect_streamable_http
+
+        return connect_streamable_http
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+from .._version import __version__ as __version__

@@ -2,319 +2,88 @@
 Dynamic model configuration for LLMSwap Web UI.
 
 Allows users to customize available models via:
-1. Default models (built-in, August 2026)
-2. Config file (~/.llmswap/models.json)
-3. Environment variable (LLMSWAP_CUSTOM_MODELS)
+1. Default models (built-in, December 2026)
+2. Synced catalog cache (~/.llmswap/catalog_cache.json)
+3. Config file (~/.llmswap/models.json)
+4. Environment variables (LLMSWAP_CUSTOM_MODELS, LLMSWAP_<PROVIDER>_MODEL)
 
 Copyright (c) 2025 Sreenath M Menon
 Licensed under the MIT License
 """
 
-import os
+from __future__ import annotations
+
 import json
+import math
+import os
+from copy import deepcopy
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Any, Dict, List
 
-# Audited against provider documentation on 2026-08-03. Prices are USD per
-# million input/output tokens and exclude provider-specific search/tool fees.
-DEFAULT_MODELS = {
-    "openai": [
-        {
-            "id": "gpt-5.6",
-            "name": "GPT-5.6 Sol",
-            "description": "OpenAI • Frontier model",
-            "featured": True,
-            "pricing": {"input": 5.0, "output": 30.0},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-5.6-terra",
-            "name": "GPT-5.6 Terra",
-            "description": "OpenAI • Balanced frontier model",
-            "featured": True,
-            "pricing": {"input": 2.5, "output": 15.0},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-5.6-luna",
-            "name": "GPT-5.6 Luna",
-            "description": "OpenAI • Fast and economical",
-            "featured": True,
-            "pricing": {"input": 1.0, "output": 6.0},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-5.5",
-            "name": "GPT-5.5",
-            "description": "OpenAI • Previous frontier generation",
-            "pricing": {"input": 5.0, "output": 30.0},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-5.4",
-            "name": "GPT-5.4",
-            "description": "OpenAI • General-purpose reasoning",
-            "pricing": {"input": 2.5, "output": 15.0},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-5.4-mini",
-            "name": "GPT-5.4 Mini",
-            "description": "OpenAI • Efficient reasoning",
-            "pricing": {"input": 0.75, "output": 4.50},
-            "status": "stable",
-        },
-        {
-            "id": "gpt-4.1",
-            "name": "GPT-4.1",
-            "description": "OpenAI • Non-reasoning model",
-            "pricing": {"input": 2.0, "output": 8.0},
-            "status": "stable",
-        },
-    ],
-    "anthropic": [
-        {
-            "id": "claude-sonnet-5",
-            "name": "Claude Sonnet 5",
-            "description": "Anthropic • Balanced frontier model",
-            "featured": True,
-            "pricing": {"input": 3.0, "output": 15.0},
-            "status": "stable",
-        },
-        {
-            "id": "claude-opus-5",
-            "name": "Claude Opus 5",
-            "description": "Anthropic • Most capable",
-            "featured": True,
-            "pricing": {"input": 5.0, "output": 25.0},
-            "status": "stable",
-        },
-        {
-            "id": "claude-fable-5",
-            "name": "Claude Fable 5",
-            "description": "Anthropic • Premium model",
-            "pricing": {"input": 10.0, "output": 50.0},
-            "status": "stable",
-        },
-        {
-            "id": "claude-sonnet-4-6",
-            "name": "Claude Sonnet 4.6",
-            "description": "Anthropic • Previous Sonnet generation",
-            "pricing": {"input": 3.0, "output": 15.0},
-            "status": "stable",
-        },
-        {
-            "id": "claude-haiku-4-5",
-            "name": "Claude Haiku 4.5",
-            "description": "Anthropic • Fast and economical",
-            "pricing": {"input": 1.0, "output": 5.0},
-            "status": "stable",
-        },
-    ],
-    "google": [
-        {
-            "id": "gemini-3.6-flash",
-            "name": "Gemini 3.6 Flash",
-            "description": "Google • Recommended multimodal model",
-            "featured": True,
-            "pricing": {"input": 1.50, "output": 7.50},
-            "status": "stable",
-        },
-        {
-            "id": "gemini-3.5-flash",
-            "name": "Gemini 3.5 Flash",
-            "description": "Google • General-purpose multimodal",
-            "featured": True,
-            "pricing": {"input": 1.50, "output": 9.0},
-            "status": "stable",
-        },
-        {
-            "id": "gemini-3.5-flash-lite",
-            "name": "Gemini 3.5 Flash-Lite",
-            "description": "Google • Low-cost multimodal",
-            "featured": True,
-            "pricing": {"input": 0.30, "output": 2.50},
-            "status": "stable",
-        },
-        {
-            "id": "gemini-3.1-pro-preview",
-            "name": "Gemini 3.1 Pro Preview",
-            "description": "Google • Advanced reasoning preview",
-            "pricing": {"input": 2.0, "output": 12.0},
-            "status": "preview",
-        },
-    ],
-    "xai": [
-        {
-            "id": "grok-4.5",
-            "name": "Grok 4.5",
-            "description": "xAI • Current flagship",
-            "featured": True,
-            "pricing": {"input": 2.0, "output": 6.0},
-            "status": "stable",
-        },
-        {
-            "id": "grok-4.3",
-            "name": "Grok 4.3",
-            "description": "xAI • Previous generation",
-            "pricing": {"input": 1.25, "output": 2.50},
-            "status": "stable",
-        },
-    ],
-    "groq": [
-        {
-            "id": "openai/gpt-oss-120b",
-            "name": "GPT-OSS 120B",
-            "description": "Groq • Production Open-Weight",
-            "featured": True,
-            "pricing": {"input": 0.15, "output": 0.60},
-            "status": "stable",
-        },
-        {
-            "id": "openai/gpt-oss-20b",
-            "name": "GPT-OSS 20B",
-            "description": "Groq • Fast Open-Weight",
-            "featured": True,
-            "pricing": {"input": 0.075, "output": 0.30},
-            "status": "stable",
-        },
-        {
-            "id": "qwen/qwen3.6-27b",
-            "name": "Qwen 3.6 27B",
-            "description": "Groq • Fast preview model",
-            "pricing": {"input": 0.60, "output": 3.0},
-            "status": "preview",
-        },
-    ],
-    "perplexity": [
-        {
-            "id": "sonar",
-            "name": "Sonar",
-            "description": "Perplexity • Search-enhanced",
-            "pricing": {"input": 1.0, "output": 1.0},
-            "status": "stable",
-        },
-        {
-            "id": "sonar-pro",
-            "name": "Sonar Pro",
-            "description": "Perplexity • Advanced search",
-            "featured": True,
-            "pricing": {"input": 3.0, "output": 15.0},
-            "status": "stable",
-        },
-        {
-            "id": "sonar-reasoning-pro",
-            "name": "Sonar Reasoning Pro",
-            "description": "Perplexity • Search with reasoning",
-            "pricing": {"input": 2.0, "output": 8.0},
-            "status": "stable",
-        },
-        {
-            "id": "sonar-deep-research",
-            "name": "Sonar Deep Research",
-            "description": "Perplexity • Multi-step research",
-            "pricing": {"input": 2.0, "output": 8.0},
-            "status": "stable",
-        },
-    ],
-    "cohere": [
-        {
-            "id": "command-a-plus-05-2026",
-            "name": "Command A+",
-            "description": "Cohere • Agentic Multimodal",
-            "featured": True,
-            "pricing": {"input": 0, "output": 0},
-            "status": "stable",
-        },
-        {
-            "id": "command-a-03-2025",
-            "name": "Command A",
-            "description": "Cohere • Enterprise agentic model",
-            "pricing": {"input": 2.5, "output": 10.0},
-            "status": "stable",
-        },
-        {
-            "id": "command-a-reasoning-08-2025",
-            "name": "Command A Reasoning",
-            "description": "Cohere • Reasoning model",
-            "pricing": {"input": 2.5, "output": 10.0},
-            "status": "stable",
-        },
-    ],
-    "ollama": [
-        {
-            "id": "qwen3.5:9b",
-            "name": "Qwen 3.5 9B (Local)",
-            "description": "Ollama • Free, Self-hosted",
-            "featured": True,
-            "pricing": {"input": 0, "output": 0},
-            "status": "local",
-        },
-        {
-            "id": "gpt-oss:20b",
-            "name": "GPT-OSS 20B (Local)",
-            "description": "Ollama • Local open-weight model",
-            "pricing": {"input": 0, "output": 0},
-            "status": "local",
-        },
-        {
-            "id": "deepseek-r1:8b",
-            "name": "DeepSeek R1 8B (Local)",
-            "description": "Ollama • Reasoning Model",
-            "pricing": {"input": 0, "output": 0},
-            "status": "local",
-        },
-    ],
-    "watsonx": [
-        {
-            "id": "ibm/granite-4-h-small",
-            "name": "Granite 4 H Small",
-            "description": "IBM watsonx • Current IBM model",
-            "featured": True,
-            "pricing": {"input": 0.0636, "output": 0.265},
-            "status": "stable",
-        },
-    ],
-    "sarvam": [
-        {
-            "id": "sarvam-105b",
-            "name": "Sarvam 105B",
-            "description": "Sarvam AI • Indic Frontier",
-            "featured": True,
-            "pricing": {"input": 0.50, "output": 1.50},
-            "status": "stable",
-        },
-        {
-            "id": "sarvam-30b",
-            "name": "Sarvam 30B",
-            "description": "Sarvam AI • Efficient Indic model",
-            "pricing": {"input": 0.25, "output": 0.75},
-            "status": "stable",
-        },
-    ],
-}
+from ..catalog import get_builtin_catalog_models_for_web
+from ..private_storage import atomic_write_text, ensure_private_dir
+from ..provider_registry import get_provider_names
+
+MAX_CUSTOM_PROVIDERS = 64
+MAX_MODELS_PER_PROVIDER = 1_000
+MAX_MODEL_FIELD_CHARS = 2_048
+MAX_CATALOG_FILE_BYTES = 4 * 1024 * 1024
+MAX_PRICE_PER_MILLION = 1_000_000.0
+
+# Sourced from core llmswap.catalog so core never depends on llmswap.web.
+DEFAULT_MODELS = get_builtin_catalog_models_for_web()
 
 
-def get_model_provider(model_id: str) -> str:
-    """Resolve a built-in model ID to the llmswap provider name.
+def _canonical_provider(provider: str) -> str:
+    normalized = provider.strip().lower()
+    return "gemini" if normalized == "google" else normalized
 
-    Exact catalog lookup is important for IDs such as ``openai/gpt-oss-120b``:
-    the same model family can be served by Groq or watsonx, so substring-based
-    routing alone is ambiguous. Custom models should be passed with an explicit
-    provider.
-    """
+
+def _catalog_provider(provider: str) -> str | None:
+    """Return a supported catalog key; catalog entries are model, not adapter, extensions."""
+
+    if (
+        not isinstance(provider, str)
+        or not provider
+        or provider != provider.strip()
+        or len(provider) > 128
+    ):
+        return None
+    canonical = _canonical_provider(provider)
+    if canonical not in set(get_provider_names()):
+        return None
+    return "google" if canonical == "gemini" else canonical
+
+
+def resolve_model_target(target: str) -> tuple[str, str]:
+    """Resolve ``provider:model`` or one unambiguous legacy model ID."""
+
+    if not isinstance(target, str) or not target or target != target.strip():
+        raise ValueError("Model target must be a non-empty string")
+    if len(target) > MAX_MODEL_FIELD_CHARS:
+        raise ValueError("Model target is too long")
+
+    provider_prefix, separator, explicit_model = target.partition(":")
+    known_providers = {
+        _canonical_provider(provider) for provider in get_available_models()
+    }
+    explicit_provider = _canonical_provider(provider_prefix)
+    if separator and explicit_provider in known_providers and explicit_model:
+        return explicit_provider, explicit_model
+
     matches = []
-    for provider, models in DEFAULT_MODELS.items():
-        if any(model["id"] == model_id for model in models):
-            matches.append("gemini" if provider == "google" else provider)
-
+    for catalog_provider, models in get_available_models().items():
+        provider = _canonical_provider(catalog_provider)
+        if any(model["id"] == target for model in models):
+            matches.append(provider)
+    matches = list(dict.fromkeys(matches))
     if len(matches) == 1:
-        return matches[0]
+        return matches[0], target
     if len(matches) > 1:
-        # Groq is the established default host for the shared GPT-OSS ID.
-        return "groq" if "groq" in matches else matches[0]
+        choices = ", ".join(f"{provider}:{target}" for provider in matches)
+        raise ValueError(f"Model ID is ambiguous; use one of: {choices}")
 
-    lowered = model_id.lower()
+    lowered = target.lower()
     prefixes = {
         "claude": "anthropic",
         "gemini": "gemini",
@@ -330,14 +99,25 @@ def get_model_provider(model_id: str) -> str:
     }
     for prefix, provider in prefixes.items():
         if lowered.startswith(prefix):
-            return provider
-    return "ollama"
+            return provider, target
+    return "ollama", target
+
+
+def get_model_provider(model_id: str) -> str:
+    """Resolve a built-in model ID to the llmswap provider name.
+
+    Exact catalog lookup is important for IDs such as ``openai/gpt-oss-120b``:
+    the same model family can be served by Groq or watsonx, so substring-based
+    routing alone is ambiguous. Custom models should be passed with an explicit
+    provider.
+    """
+    return resolve_model_target(model_id)[0]
 
 
 def get_config_path() -> Path:
     """Get path to user config file."""
     config_dir = Path.home() / ".llmswap"
-    config_dir.mkdir(exist_ok=True)
+    ensure_private_dir(config_dir)
     return config_dir / "models.json"
 
 
@@ -349,8 +129,12 @@ def load_custom_models() -> Dict[str, List[Dict]]:
         return {}
 
     try:
+        if config_path.stat().st_size > MAX_CATALOG_FILE_BYTES:
+            print("Warning: Custom model catalog exceeds the size limit")
+            return {}
         with open(config_path, "r") as f:
-            return json.load(f)
+            value = json.load(f)
+            return value if isinstance(value, dict) else {}
     except (json.JSONDecodeError, IOError) as e:
         print(f"Warning: Could not load custom models: {e}")
         return {}
@@ -364,25 +148,91 @@ def load_env_models() -> List[Dict]:
         return []
 
     try:
-        return json.loads(env_models)
+        value = json.loads(env_models)
+        return value if isinstance(value, list) else []
     except json.JSONDecodeError as e:
         print(f"Warning: Invalid LLMSWAP_CUSTOM_MODELS format: {e}")
         return []
 
 
+def _validated_model(provider: str, model: object, *, custom: bool) -> Dict | None:
+    catalog_provider = _catalog_provider(provider)
+    if catalog_provider is None:
+        return None
+    if not isinstance(model, dict):
+        return None
+    model_id = model.get("id")
+    if (
+        not isinstance(model_id, str)
+        or not model_id
+        or model_id != model_id.strip()
+        or len(model_id) > MAX_MODEL_FIELD_CHARS
+    ):
+        return None
+    record: Dict[str, Any] = {"id": model_id}
+    for field in ("name", "description", "status"):
+        value = model.get(field)
+        if value is not None and (
+            not isinstance(value, str) or len(value) > MAX_MODEL_FIELD_CHARS
+        ):
+            return None
+        if value is not None:
+            record[field] = value
+    if model.get("featured") is not None:
+        if not isinstance(model["featured"], bool):
+            return None
+        record["featured"] = model["featured"]
+    pricing_present = "pricing" in model
+    pricing = model.get("pricing", {"input": 0, "output": 0})
+    if not isinstance(pricing, dict):
+        return None
+    clean_pricing = {}
+    for field in ("input", "output"):
+        try:
+            price = float(pricing.get(field, 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(price) or not 0 <= price <= MAX_PRICE_PER_MILLION:
+            return None
+        clean_pricing[field] = price
+    record["pricing"] = clean_pricing
+    pricing_known = model.get("pricing_known", pricing_present or not custom)
+    if not isinstance(pricing_known, bool):
+        return None
+    record["pricing_known"] = pricing_known
+    canonical = _canonical_provider(catalog_provider)
+    record["provider"] = canonical
+    record["target"] = f"{canonical}:{model_id}"
+    if custom:
+        record["custom"] = True
+    return record
+
+
 def merge_models(base: Dict, custom: Dict) -> Dict:
-    """Merge custom models with base models."""
-    result = base.copy()
+    """Merge without mutating inputs; later records replace same-provider IDs."""
 
-    for provider, models in custom.items():
-        if provider not in result:
-            result[provider] = []
-
-        # Add custom models with custom flag
-        for model in models:
-            model["custom"] = True
-            result[provider].append(model)
-
+    result: Dict[str, List[Dict]] = {}
+    for source, is_custom in ((base, False), (custom, True)):
+        if not isinstance(source, dict):
+            continue
+        for provider, models in list(source.items())[:MAX_CUSTOM_PROVIDERS]:
+            if not isinstance(provider, str) or not isinstance(models, list):
+                continue
+            catalog_provider = _catalog_provider(provider)
+            if catalog_provider is None:
+                continue
+            bucket = result.setdefault(catalog_provider, [])
+            positions = {model["id"]: index for index, model in enumerate(bucket)}
+            for raw_model in models[:MAX_MODELS_PER_PROVIDER]:
+                model = _validated_model(catalog_provider, raw_model, custom=is_custom)
+                if model is None:
+                    continue
+                position = positions.get(model["id"])
+                if position is None:
+                    positions[model["id"]] = len(bucket)
+                    bucket.append(model)
+                else:
+                    bucket[position] = model
     return result
 
 
@@ -399,7 +249,7 @@ def get_available_models() -> Dict[str, List[Dict]]:
     Returns:
         Dict mapping provider name to list of model configs
     """
-    models = DEFAULT_MODELS.copy()
+    models = merge_models(DEFAULT_MODELS, {})
 
     # Load from config file
     custom_file = load_custom_models()
@@ -410,9 +260,13 @@ def get_available_models() -> Dict[str, List[Dict]]:
     env_models = load_env_models()
     if env_models:
         # Group env models by provider
-        env_by_provider = {}
-        for model in env_models:
+        env_by_provider: Dict[str, List[Dict]] = {}
+        for model in env_models[: MAX_CUSTOM_PROVIDERS * MAX_MODELS_PER_PROVIDER]:
+            if not isinstance(model, dict):
+                continue
             provider = model.get("provider", "custom")
+            if not isinstance(provider, str):
+                continue
             if provider not in env_by_provider:
                 env_by_provider[provider] = []
             env_by_provider[provider].append(model)
@@ -430,26 +284,38 @@ def save_custom_model(provider: str, model: Dict):
         provider: Provider name (e.g., "openai", "custom")
         model: Model configuration dict
     """
+    catalog_provider = _catalog_provider(provider)
+    if catalog_provider is None:
+        raise ValueError("Invalid provider name")
+    validated = _validated_model(catalog_provider, model, custom=True)
+    if validated is None:
+        raise ValueError("Invalid custom model record")
     config_path = get_config_path()
 
-    # Load existing
-    if config_path.exists():
-        with open(config_path, "r") as f:
-            models = json.load(f)
-    else:
+    # Load existing through the same bounded parser used by the Arena.
+    models = load_custom_models()
+    if not isinstance(models, dict):
         models = {}
 
     # Add new model
-    if provider not in models:
-        models[provider] = []
+    if catalog_provider not in models or not isinstance(models[catalog_provider], list):
+        models[catalog_provider] = []
 
-    # Mark as custom
-    model["custom"] = True
-    models[provider].append(model)
+    stored = {
+        key: deepcopy(value)
+        for key, value in validated.items()
+        if key not in {"provider", "target"}
+    }
+    stored["custom"] = True
+    models[catalog_provider] = [
+        item
+        for item in models[catalog_provider]
+        if isinstance(item, dict) and item.get("id") != stored["id"]
+    ]
+    models[catalog_provider].append(stored)
 
     # Save
-    with open(config_path, "w") as f:
-        json.dump(models, f, indent=2)
+    atomic_write_text(config_path, json.dumps(models, indent=2))
 
 
 def remove_custom_model(provider: str, model_id: str) -> bool:
@@ -463,27 +329,36 @@ def remove_custom_model(provider: str, model_id: str) -> bool:
     Returns:
         True if removed, False if not found
     """
+    catalog_provider = _catalog_provider(provider)
+    if catalog_provider is None or not isinstance(model_id, str) or not model_id:
+        return False
     config_path = get_config_path()
 
     if not config_path.exists():
         return False
 
-    with open(config_path, "r") as f:
-        models = json.load(f)
+    models = load_custom_models()
 
-    if provider not in models:
+    if (
+        not isinstance(models, dict)
+        or catalog_provider not in models
+        or not isinstance(models[catalog_provider], list)
+    ):
         return False
 
     # Remove model
-    original_len = len(models[provider])
-    models[provider] = [m for m in models[provider] if m.get("id") != model_id]
+    original_len = len(models[catalog_provider])
+    models[catalog_provider] = [
+        model
+        for model in models[catalog_provider]
+        if not isinstance(model, dict) or model.get("id") != model_id
+    ]
 
-    if len(models[provider]) == original_len:
+    if len(models[catalog_provider]) == original_len:
         return False  # Not found
 
     # Save
-    with open(config_path, "w") as f:
-        json.dump(models, f, indent=2)
+    atomic_write_text(config_path, json.dumps(models, indent=2))
 
     return True
 
@@ -496,8 +371,7 @@ def get_featured_models() -> List[Dict]:
     for provider, models in all_models.items():
         for model in models:
             if model.get("featured"):
-                model["provider"] = provider
-                featured.append(model)
+                featured.append(deepcopy(model))
 
     return featured
 
@@ -512,12 +386,32 @@ def get_model_pricing(model_id: str) -> Dict[str, float]:
     Returns:
         Dict with 'input' and 'output' pricing per 1M tokens
     """
-    all_models = get_available_models()
+    info = get_model_pricing_info(model_id)
+    return {"input": info["input"], "output": info["output"]}
 
-    for provider, models in all_models.items():
+
+def get_model_pricing_info(model_id: str) -> Dict[str, float | bool]:
+    """Return rates plus whether the catalog has authoritative pricing.
+
+    Unknown pricing is deliberately distinct from a known zero price such as a
+    local Ollama model.
+    """
+
+    try:
+        wanted_provider, wanted_model = resolve_model_target(model_id)
+    except ValueError:
+        return {"input": 0.0, "output": 0.0, "known": False}
+    for provider, models in get_available_models().items():
+        if _canonical_provider(provider) != wanted_provider:
+            continue
         for model in models:
-            if model["id"] == model_id:
-                return model.get("pricing", {"input": 0, "output": 0})
+            if model["id"] == wanted_model:
+                pricing = deepcopy(model.get("pricing", {"input": 0, "output": 0}))
+                return {
+                    "input": float(pricing.get("input", 0) or 0),
+                    "output": float(pricing.get("output", 0) or 0),
+                    "known": bool(model.get("pricing_known", True)),
+                }
 
     # Default pricing if not found
-    return {"input": 3.0, "output": 15.0}
+    return {"input": 0.0, "output": 0.0, "known": False}

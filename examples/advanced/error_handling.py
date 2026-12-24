@@ -1,130 +1,72 @@
-"""
-Error Handling Example
+"""Handle LLMSwap provider failures without leaking or orphaning clients.
 
-Demonstrates comprehensive error handling with LLMSwap's enhanced exceptions.
-
-Before running:
-    # Intentionally use wrong API key to see errors
-    export ANTHROPIC_API_KEY=wrong-key
+The example uses whichever provider credentials are already configured. It does
+not manufacture a failed request or silently switch to a provider with no key.
 """
 
-from llmswap import LLMClient
-from llmswap import (
-    RateLimitError,
-    AuthenticationError,
-    TimeoutError,
-    InvalidRequestError,
-    QuotaExceededError,
-    ProviderError,
-    AllProvidersFailedError
-)
 import time
+from typing import Optional
+
+from llmswap import (
+    AllProvidersFailedError,
+    AuthenticationError,
+    LLMClient,
+    ProviderError,
+    RateLimitError,
+    TimeoutError,
+)
+from llmswap.environment import load_customer_env
 
 
-def main():
-    """Demonstrate error handling patterns."""
-    
-    # Example 1: Handle authentication errors
-    print("=== Example 1: Authentication Error Handling ===")
-    try:
-        # This will fail if API key is wrong
-        client = LLMClient(provider="anthropic", api_key="wrong-key")
-        response = client.query("Hello")
-    except AuthenticationError as e:
-        print(f"Auth failed: {e}")
-        print("Switching to another provider...")
-        # Fallback to another provider
-        client = LLMClient(provider="openai")
-    
-    print()
-    
-    # Example 2: Handle rate limits with retry
-    print("=== Example 2: Rate Limit Handling ===")
-    
-    def query_with_retry(client, prompt, max_retries=3):
-        """Retry on rate limits with exponential backoff."""
-        for attempt in range(max_retries):
-            try:
-                return client.query(prompt)
-            except RateLimitError as e:
-                if attempt < max_retries - 1:
-                    wait_time = e.retry_after or (2 ** attempt)
-                    print(f"Rate limited. Waiting {wait_time}s...")
-                    time.sleep(wait_time)
-                    continue
-                raise
-        return None
-    
-    try:
-        response = query_with_retry(client, "What is 2+2?")
-        print(response)
-    except RateLimitError as e:
-        print(f"Still rate limited after retries: {e}")
-    
-    print()
-    
-    # Example 3: Catch all provider errors
-    print("=== Example 3: General Provider Error Handling ===")
-    try:
-        client = LLMClient(provider="anthropic")
-        response = client.query("Test query")
-    except ProviderError as e:
-        print(f"Provider error: {e}")
-        print(f"Error type: {e.error_type}")
-        print(f"Provider: {e.provider}")
-        if e.status_code:
-            print(f"Status code: {e.status_code}")
-    
-    print()
-    
-    # Example 4: Multiple providers with fallback
-    print("=== Example 4: Automatic Fallback ===")
-    try:
-        # Enable automatic fallback
-        client = LLMClient(fallback=True)
-        response = client.query("Hello!")
-        print(f"Success with {client.current_provider}")
-    except AllProvidersFailedError as e:
-        print(f"All providers failed: {e}")
-        print("Check your API keys!")
-    
-    print()
-    
-    # Example 5: Specific error handling
-    print("=== Example 5: Specific Error Types ===")
-    
-    providers = ["anthropic", "openai", "gemini"]
-    
-    for provider in providers:
+def query_with_retry(
+    client: LLMClient, prompt: str, *, max_attempts: int = 3
+) -> Optional[object]:
+    """Retry only rate limits; authentication and request errors are not retried."""
+    for attempt in range(max_attempts):
         try:
-            print(f"Trying {provider}...")
-            client = LLMClient(provider=provider)
-            response = client.query("Quick test")
-            print(f"✓ {provider} works!")
-            break
-        except AuthenticationError:
-            print(f"✗ {provider}: Authentication failed")
-        except RateLimitError:
-            print(f"✗ {provider}: Rate limited")
-        except TimeoutError:
-            print(f"✗ {provider}: Timeout")
-        except ProviderError as e:
-            print(f"✗ {provider}: {e.error_type}")
-    
-    print()
-    
-    # Example 6: Error context
-    print("=== Example 6: Error Context ===")
+            return client.query(prompt)
+        except RateLimitError as error:
+            if attempt + 1 == max_attempts:
+                raise
+            delay = error.retry_after or min(2**attempt, 8)
+            print(f"Rate limited; retrying in {delay} seconds...")
+            time.sleep(delay)
+    return None
+
+
+def main() -> int:
+    """Run one real request and demonstrate the public exception categories."""
+    load_customer_env()
     try:
-        client = LLMClient(provider="anthropic")
-        response = client.query("Test")
-    except ProviderError as e:
-        print(f"Error: {e.safe_message}")
-        if e.context:
-            print(f"Context: {e.context}")
-    
-    print("\n✅ Error handling examples complete!")
+        # Auto-detection chooses only a configured provider. The context manager
+        # closes every transport, including when a request raises.
+        with LLMClient(fallback=True, workspace_enabled=False) as client:
+            response = query_with_retry(
+                client, "Reply with one short sentence describing graceful failure."
+            )
+            if response is None:
+                print("No response was returned.")
+                return 1
+            print(response.content)
+            print(f"Provider: {response.provider}; model: {response.model}")
+            return 0
+    except AuthenticationError:
+        print("Authentication failed. Check the configured provider API key.")
+    except RateLimitError as error:
+        suffix = (
+            f" Retry after {error.retry_after} seconds." if error.retry_after else ""
+        )
+        print(f"The provider remained rate limited after bounded retries.{suffix}")
+    except TimeoutError:
+        print("The provider request timed out.")
+    except AllProvidersFailedError:
+        print("Every configured fallback provider failed.")
+    except ProviderError as error:
+        # Public LLMSwap exceptions expose a category-safe message, not the
+        # provider's raw response body, prompt, key, or exception chain.
+        print(f"Provider request failed ({error.error_type}): {error.safe_message}")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

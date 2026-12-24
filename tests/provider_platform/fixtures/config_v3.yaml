@@ -1,0 +1,79 @@
+config_version: 3
+provider:
+  default: auto
+  fallback_order:
+    - anthropic
+    - openai
+    - gemini
+    - cohere
+    - perplexity
+    - watsonx
+    - groq
+    - ollama
+    - xai
+    - sarvam
+  models:
+    anthropic: claude-sonnet-5
+    openai: gpt-5.6
+    gemini: gemini-3.6-flash
+    cohere: command-a-plus-05-2026
+    perplexity: sonar-pro
+    watsonx: ibm/granite-4-h-small
+    groq: openai/gpt-oss-120b
+    ollama: qwen3.5:9b
+    xai: grok-4.5
+    sarvam: sarvam-105b
+output:
+  default_dir: ~/Documents/llmswap-generated
+  auto_save: true
+  file_naming: timestamp
+  permissions: "600"
+  formats:
+    code: .md
+    docs: .md
+    scripts: .sh
+chat:
+  auto_clear: false
+  context_limit: 50
+  provider_switch_warning: true
+  show_token_count: true
+  show_cost: true
+performance:
+  cache:
+    enabled: false
+    ttl: 3600
+    max_size_mb: 100
+  analytics:
+    enabled: false
+    retention_days: 30
+  network:
+    timeout: 30
+    retry_attempts: 3
+    concurrent_limit: 5
+security:
+  api_key_validation: true
+  secure_storage: true
+  data_policy: balanced
+  mcp:
+    approve_tools: true
+    inherit_environment: false
+    allow_private_network: false
+  logging:
+    level: INFO
+    file: ~/.llmswap/logs/llmswap.log
+    max_size_mb: 10
+cli:
+  quiet_mode: false
+  color_output: true
+  progress_bars: true
+  confirmation_prompts: true
+integrations:
+  editor: auto
+  browser: auto
+  git_integration: true
+aliases: {}
+advanced:
+  experimental_features: false
+  debug_mode: false
+  telemetry: false
+  auto_update_check: true

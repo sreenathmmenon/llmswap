@@ -1,18 +1,38 @@
 """Main LLMClient class for llmswap."""
 
-import os
+import hashlib
+import json
+import logging
+import re
 import time
-from typing import Optional, List, Dict, Any
+from contextlib import suppress
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from .response import LLMResponse
-from .exceptions import ConfigurationError, AllProvidersFailedError, ProviderError
 from .cache import InMemoryCache
+from .capabilities import (
+    filter_supported_option_kwargs,
+    normalize_reasoning_effort,
+)
+from .exceptions import (
+    AllProvidersFailedError,
+    ConfigurationError,
+    DataPolicyViolation,
+    ProviderError,
+)
+from .provider_platform.factory import create_provider
 from .provider_registry import get_provider_names
-from .security import safe_error_string
+from .response import LLMResponse
+from .security import DataPolicy, safe_error_string
+
+logger = logging.getLogger(__name__)
 
 
 class LLMClient:
     """Simple client for any LLM provider."""
+
+    MAX_MCP_DISCOVERED_TOOLS = 512
+    MAX_MCP_DISCOVERY_BYTES = 8 * 1024 * 1024
+    MAX_MCP_TOOL_BYTES = 256 * 1024
 
     def __init__(
         self,
@@ -24,7 +44,8 @@ class LLMClient:
         cache_ttl: int = 3600,
         cache_max_size_mb: int = 100,
         analytics_enabled: bool = False,
-        workspace_enabled: bool = True,
+        workspace_enabled: bool = False,
+        data_policy: Optional[str] = None,
     ):
         """Initialize LLM client.
 
@@ -41,6 +62,9 @@ class LLMClient:
         """
         self.fallback_enabled = fallback
         self.current_provider = None
+        self._current_provider_name = "none"
+        self._closed = False
+        self.data_policy = DataPolicy(data_policy)
 
         # Provider priority order for auto-detection and fallback
         self.provider_order = get_provider_names()
@@ -50,88 +74,68 @@ class LLMClient:
             InMemoryCache(cache_max_size_mb, cache_ttl) if cache_enabled else None
         )
 
-        # Initialize analytics if enabled (NEW - optional feature)
-        self._analytics_enabled = analytics_enabled
+        # Legacy analytics/workspace flags are retained as no-op parameters
+        # for call-site compatibility; v6 uses structured audit logs and OTEL.
+        self._analytics_enabled = False
         self._usage_tracker = None
         self._cost_estimator = None
-
-        if analytics_enabled:
-            try:
-                from .analytics.usage_tracker import UsageTracker
-                from .metrics.cost_estimator import CostEstimator
-
-                self._usage_tracker = UsageTracker()
-                self._cost_estimator = CostEstimator()
-            except ImportError:
-                # Analytics modules not available - continue without them
-                self._analytics_enabled = False
-
-        # Provider-native conversation management (v5.0.0)
-        # No local conversation storage - providers handle context natively
-        self._chat_session_active = False
-        self._current_chat_provider = None
-
-        # Session-specific analytics (reset on provider switch)
-        self._session_tokens = 0
-        self._session_cost = 0.0
-        self._session_start_time = None
-
-        # MCP integration (v5.3.0)
-        self._mcp_servers = {}  # {server_name: MCPClient}
-        self._mcp_tools = {}  # {tool_name: {server, definition, handler}}
-        self._mcp_enabled = False
-
-        # Workspace detection and learning tracking (v5.1.0)
         self.workspace_dir = None
         self.workspace_manager = None
         self.learnings_tracker = None
 
-        if workspace_enabled:
-            try:
-                from .workspace.detector import WorkspaceDetector
-                from .workspace.manager import WorkspaceManager
-                from .workspace.learnings_tracker import LearningsTracker
-                from .workspace.registry import WorkspaceRegistry
-                from pathlib import Path
+        # Provider-native conversation management
+        # No local conversation storage - providers handle context natively
+        self._chat_session_active = False
+        self._current_chat_provider = None
 
-                self.workspace_dir = WorkspaceDetector.detect()
+        # Session token tracking (reset on provider switch)
+        self._session_tokens = 0
+        self._session_cost = 0.0
+        self._session_start_time = None
 
-                if self.workspace_dir:
-                    workspace_id = self.workspace_dir.name
-                    registry = WorkspaceRegistry()
-                    all_workspaces = registry.list_workspaces()
+        # MCP integration
+        self._mcp_servers: Dict[str, Any] = {}  # {server_name: MCPClient}
+        self._mcp_tools: Dict[str, Dict[str, Any]] = {}
+        self._mcp_enabled = False
+        from .execution import ExecutionGuard
 
-                    for ws in all_workspaces:
-                        if ws["workspace_id"] == workspace_id:
-                            project_path = Path(ws["project_path"])
-                            self.workspace_manager = WorkspaceManager(project_path)
-                            self.learnings_tracker = LearningsTracker(
-                                self.workspace_manager
-                            )
-                            break
-            except Exception:
-                pass
+        self._execution_guard = ExecutionGuard()
 
         if provider == "auto":
             self.current_provider = self._detect_available_provider()
         else:
             self.current_provider = self._initialize_provider(provider, model, api_key)
+            self._current_provider_name = str(provider).strip().lower()
 
     def _detect_available_provider(self):
         """Auto-detect first available provider based on environment variables."""
         for provider_name in self.provider_order:
+            provider = None
             try:
                 provider = self._initialize_provider(provider_name)
                 if provider.is_available():
+                    self._current_provider_name = provider_name
                     return provider
             except (ConfigurationError, ProviderError):
-                continue
+                pass
+            except BaseException:
+                if provider is not None:
+                    close = getattr(provider, "close", None)
+                    if callable(close):
+                        with suppress(Exception):
+                            close()
+                raise
+            if provider is not None:
+                close = getattr(provider, "close", None)
+                if callable(close):
+                    with suppress(Exception):
+                        close()
 
         raise ConfigurationError(
             "No LLM providers available. Set at least one API key:\n"
             "- ANTHROPIC_API_KEY\n"
             "- OPENAI_API_KEY\n"
-            "- GEMINI_API_KEY\n"
+            "- GOOGLE_API_KEY or GEMINI_API_KEY\n"
             "- WATSONX_API_KEY and WATSONX_PROJECT_ID\n"
             "Or run Ollama locally"
         )
@@ -142,84 +146,190 @@ class LLMClient:
         model: Optional[str] = None,
         api_key: Optional[str] = None,
     ):
-        """Initialize specific provider with config-based model defaults."""
+        """Initialize one provider through the shared construction path."""
 
-        # Load model from config if not specified
-        if not model:
-            try:
-                from .config import get_config
+        return create_provider(
+            provider_name,
+            model=model,
+            api_key=api_key,
+            asynchronous=False,
+        )
 
-                config = get_config()
-                model = config.get(f"provider.models.{provider_name}")
-
-                if not model:
-                    raise ConfigurationError(
-                        f"No default model configured for {provider_name}. Check your config file or run: llmswap config set provider.models.{provider_name} <model>"
-                    )
-            except ImportError:
-                raise ConfigurationError(
-                    f"Configuration system not available. Cannot determine default model for {provider_name}."
+    def _query_cache_key(
+        self,
+        prompt: str,
+        context: Optional[Dict[str, Any]],
+        *,
+        use_local_knowledge: bool,
+        use_mcp: bool,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        extra_options: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Build a cache key for the complete effective request identity."""
+        mcp_active = bool(use_mcp and self._mcp_enabled)
+        tools = None
+        if mcp_active:
+            tools = []
+            for registered_name, tool_info in sorted(self._mcp_tools.items()):
+                execution_definition = tool_info.get("execution_definition")
+                tools.append(
+                    {
+                        "name": registered_name,
+                        "server": tool_info.get("server"),
+                        "remote_name": tool_info.get("remote_name"),
+                        "definition_digest": getattr(
+                            execution_definition, "definition_digest", None
+                        ),
+                    }
                 )
+        cache_options: Dict[str, Any] = {
+            "use_local_knowledge": bool(use_local_knowledge)
+        }
+        if extra_options:
+            cache_options.update(extra_options)
+        return InMemoryCache.create_cache_key(
+            prompt,
+            context,
+            provider=provider or self.get_current_provider(),
+            model=model or self.get_current_model(),
+            request_kind="mcp_query" if mcp_active else "query",
+            tools=tools,
+            options=cache_options,
+        )
 
-        # Lazy import - only import the provider we need
-        if provider_name == "anthropic":
-            from .providers import AnthropicProvider
+    @staticmethod
+    def _chat_tool_cache_identity(tool: Any) -> Any:
+        """Return a stable, side-effect-free identity for a chat tool."""
 
-            return AnthropicProvider(api_key, model)
-        elif provider_name == "openai":
-            from .providers import OpenAIProvider
+        if isinstance(tool, Mapping):
+            return dict(tool)
+        if all(hasattr(tool, field) for field in ("name", "description", "parameters")):
+            return {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+                "required": getattr(tool, "required", None),
+                "input_schema": getattr(tool, "input_schema", None),
+            }
+        # The cache canonicalizer isolates unsupported objects by runtime
+        # identity without calling potentially hostile __repr__ methods.
+        return tool
 
-            return OpenAIProvider(api_key, model)
-        elif provider_name == "gemini":
-            from .providers import GeminiProvider
+    def _chat_cache_key(
+        self,
+        messages: List[Any],
+        context: Optional[Dict[str, Any]],
+        tools: List[Any],
+        *,
+        use_mcp: bool,
+        extra_options: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Build a key for the complete provider-native conversation request."""
 
-            return GeminiProvider(api_key, model)
-        elif provider_name == "ollama":
-            from .providers import OllamaProvider
-
-            return OllamaProvider(model=model)
-        elif provider_name == "watsonx":
-            from .providers import WatsonxProvider
-
-            # Get required environment variables
-            api_key = api_key or os.getenv("WATSONX_API_KEY")
-            project_id = os.getenv("WATSONX_PROJECT_ID")
-            url = os.getenv("WATSONX_URL", "https://eu-de.ml.cloud.ibm.com")
-
-            if not api_key:
-                raise ConfigurationError(
-                    "WATSONX_API_KEY environment variable required"
-                )
-            if not project_id:
-                raise ConfigurationError(
-                    "WATSONX_PROJECT_ID environment variable required"
-                )
-
-            return WatsonxProvider(
-                api_key=api_key, model=model, project_id=project_id, url=url
+        tool_identities = [self._chat_tool_cache_identity(tool) for tool in tools]
+        if use_mcp:
+            tool_identities.extend(
+                {
+                    "registered_name": registered_name,
+                    "server": tool_info.get("server"),
+                    "remote_name": tool_info.get("remote_name"),
+                    "definition_digest": getattr(
+                        tool_info.get("execution_definition"),
+                        "definition_digest",
+                        None,
+                    ),
+                }
+                for registered_name, tool_info in sorted(self._mcp_tools.items())
             )
-        elif provider_name == "groq":
-            from .providers import GroqProvider
+        cache_options: Dict[str, Any] = {"messages": messages}
+        if extra_options:
+            cache_options.update(extra_options)
+        return InMemoryCache.create_cache_key(
+            "chat",
+            context,
+            provider=self.get_current_provider(),
+            model=self.get_current_model(),
+            request_kind="mcp_chat" if use_mcp else "chat",
+            tools=tool_identities,
+            options=cache_options,
+            policy_mode=getattr(getattr(self, "data_policy", None), "mode", "balanced"),
+        )
 
-            return GroqProvider(api_key, model)
-        elif provider_name == "cohere":
-            from .providers import CoherProvider
+    @staticmethod
+    def _cache_response_data(response: LLMResponse) -> Dict[str, Any]:
+        """Snapshot public response fields without retaining raw vendor SDK objects."""
 
-            return CoherProvider(api_key, model)
-        elif provider_name == "perplexity":
-            from .providers import PerplexityProvider
+        return {
+            "content": response.content,
+            "provider": response.provider,
+            "model": response.model,
+            "latency": response.latency,
+            "timestamp": response.timestamp,
+            "metadata": response.metadata,
+            "usage": response.usage,
+            "reasoning_content": response.reasoning_content,
+        }
 
-            return PerplexityProvider(api_key, model)
-        elif provider_name == "xai":
-            from .providers import XAIProvider
+    @staticmethod
+    def _response_is_cacheable(response: LLMResponse) -> bool:
+        """Never persist an actionable tool proposal for later replay."""
 
-            return XAIProvider(api_key, model)
-        elif provider_name == "sarvam":
-            from .providers import SarvamProvider
+        metadata = response.metadata or {}
+        return not metadata.get("tool_calls") and not getattr(
+            response, "tool_calls", None
+        )
 
-            return SarvamProvider(api_key, model)
-        else:
-            raise ConfigurationError(f"Unknown provider: {provider_name}")
+    @staticmethod
+    def _response_from_cache(cached_data: Mapping[str, Any]) -> LLMResponse:
+        """Reconstruct an isolated response while retaining response metadata."""
+
+        response = LLMResponse(
+            content=cached_data["content"],
+            provider=cached_data.get("provider"),
+            model=cached_data.get("model"),
+            latency=cached_data.get("latency", 0.0),
+            timestamp=cached_data.get("timestamp"),
+            metadata=cached_data.get("metadata"),
+            usage=cached_data.get("usage"),
+            raw_response=cached_data.get("raw_response"),
+            from_cache=True,
+            reasoning_content=cached_data.get("reasoning_content"),
+        )
+        tool_calls = (response.metadata or {}).get("tool_calls")
+        if tool_calls:
+            setattr(response, "tool_calls", tool_calls)
+        return response
+
+    def close(self) -> None:
+        """Release the provider and every MCP connection owned by this client."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        for server_name in list(getattr(self, "_mcp_servers", {})):
+            try:
+                self.remove_mcp_server(server_name)
+            except Exception:
+                logger.warning("Failed to close MCP server %s", server_name)
+        provider = getattr(self, "current_provider", None)
+        self._close_provider(provider)
+        client_logger = getattr(self, "logger", None)
+        if client_logger is not None:
+            with suppress(Exception):
+                client_logger.close()
+
+    @staticmethod
+    def _close_provider(provider) -> None:
+        close = getattr(provider, "close", None)
+        if close is not None:
+            with suppress(Exception):
+                close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
     def query(
         self,
@@ -229,6 +339,11 @@ class LLMClient:
         cache_bypass: bool = False,
         use_local_knowledge: bool = False,
         use_mcp: bool = False,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
     ) -> LLMResponse:
         """Send query to current provider with optional fallback and caching.
 
@@ -239,165 +354,153 @@ class LLMClient:
             cache_bypass: Skip cache lookup and force fresh response
             use_local_knowledge: Use local knowledge base for context (future feature)
             use_mcp: Enable MCP tools (uses tools from connected MCP servers)
+            reasoning_effort: Portable effort ("none", "minimal", "low", "medium", "high", "max")
+            max_tokens: Explicit maximum output tokens override
+            temperature: Sampling temperature override
+            provider_options: Provider-specific extra parameters (validated, credential-free)
 
         Returns:
             LLMResponse with content, metadata, and usage info
         """
         if not self.current_provider:
             raise ConfigurationError("No provider initialized")
+        if use_mcp and (not self._mcp_enabled or not self._mcp_tools):
+            from .mcp.exceptions import MCPError
 
-        # Start timing for analytics (if enabled)
-        start_time = time.time()
-        cache_hit = False
-        fallback_used = False
-        retry_count = 0
+            raise MCPError("MCP was requested but no MCP tools are registered")
 
-        # Pre-query setup (removed estimation features)
+        normalized_effort = normalize_reasoning_effort(reasoning_effort)
+        option_meta = {
+            k: v
+            for k, v in (
+                ("reasoning_effort", normalized_effort),
+                ("max_tokens", max_tokens),
+                ("temperature", temperature),
+                (
+                    "provider_options",
+                    dict(provider_options) if provider_options else None,
+                ),
+            )
+            if v is not None
+        }
+
+        policy = getattr(self, "data_policy", None) or DataPolicy()
+        protected = policy.protect(prompt, destination=self.get_current_provider())
+        prompt = protected.text
 
         # Check cache if enabled and not bypassed
+        cache_key = (
+            self._query_cache_key(
+                prompt,
+                cache_context,
+                use_local_knowledge=use_local_knowledge,
+                use_mcp=use_mcp,
+                extra_options=option_meta or None,
+            )
+            if self._cache
+            else None
+        )
         if self._cache and not cache_bypass:
-            cache_key = InMemoryCache.create_cache_key(prompt, cache_context)
+            assert cache_key is not None
             cached_data = self._cache.get(cache_key)
 
-            if cached_data:
-                cache_hit = True
-                # Reconstruct response from cached data
-                response = LLMResponse(
-                    content=cached_data["content"],
-                    provider=cached_data.get("provider"),
-                    model=cached_data.get("model"),
-                    usage=cached_data.get("usage"),
-                    raw_response=cached_data.get("raw_response"),
-                )
-                # Mark as from cache
-                response.from_cache = True
-
-                # Record analytics for cached response (if enabled)
-                self._record_analytics(
-                    response,
-                    start_time,
-                    cache_hit,
-                    fallback_used,
-                    retry_count,
-                    success=True,
-                )
-
-                return response
+            if cached_data is not None:
+                return self._response_from_cache(cached_data)
 
         try:
             # If MCP is enabled, use chat with tools instead of simple query
             if use_mcp and self._mcp_enabled:
                 response = self.chat(
-                    prompt, cache_context, cache_ttl, cache_bypass, use_mcp=True
+                    prompt,
+                    cache_context,
+                    cache_ttl,
+                    cache_bypass,
+                    use_mcp=True,
+                    reasoning_effort=normalized_effort,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    provider_options=provider_options,
                 )
             else:
-                response = self.current_provider.query(prompt)
+                call_opts = filter_supported_option_kwargs(
+                    self.current_provider.query,
+                    reasoning_effort=normalized_effort,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    provider_options=provider_options,
+                )
+                response = self.current_provider.query(prompt, **call_opts)
 
             # Store in cache if enabled
-            if self._cache:
-                cache_key = InMemoryCache.create_cache_key(prompt, cache_context)
-                cache_data = {
-                    "content": response.content,
-                    "provider": response.provider,
-                    "model": response.model,
-                    "usage": response.usage,
-                    "raw_response": response.raw_response,
-                }
+            if self._cache and self._response_is_cacheable(response):
+                assert cache_key is not None
+                cache_data = self._cache_response_data(response)
                 self._cache.set(cache_key, cache_data, cache_ttl)
-
-            # Record analytics for successful response (if enabled)
-            self._record_analytics(
-                response,
-                start_time,
-                cache_hit,
-                fallback_used,
-                retry_count,
-                success=True,
-            )
-
-            # Track learnings if workspace exists (v5.1.0)
-            if self.learnings_tracker and not cache_hit:
-                try:
-                    self.learnings_tracker.extract_and_save(prompt, response.content)
-                    if self.workspace_manager:
-                        self.workspace_manager.increment_query_count()
-                except Exception:
-                    pass
 
             return response
 
+        except DataPolicyViolation:
+            raise
         except Exception as e:
+            if use_mcp:
+                # The legacy fallback path calls provider.query() and would
+                # silently discard the explicitly requested tool capability.
+                raise
             if not self.fallback_enabled:
-                # Record analytics for failed response (if enabled)
-                self._record_analytics(
-                    None,
-                    start_time,
-                    cache_hit,
-                    fallback_used,
-                    retry_count,
-                    success=False,
-                    error=e,
-                )
                 raise
 
             # Try fallback providers
-            fallback_used = True
             current_provider_name = self.get_current_provider()
+            last_error = e
             for provider_name in self.provider_order:
                 if provider_name == current_provider_name:
                     continue  # Skip current provider
 
-                retry_count += 1
+                provider = None
                 try:
                     provider = self._initialize_provider(provider_name)
                     if provider.is_available():
-                        response = provider.query(prompt)
+                        fallback_opts = filter_supported_option_kwargs(
+                            provider.query,
+                            reasoning_effort=normalized_effort,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            provider_options=provider_options,
+                        )
+                        response = provider.query(prompt, **fallback_opts)
 
                         # Store in cache if enabled
-                        if self._cache:
-                            cache_key = InMemoryCache.create_cache_key(
-                                prompt, cache_context
+                        if self._cache and self._response_is_cacheable(response):
+                            fallback_cache_key = self._query_cache_key(
+                                prompt,
+                                cache_context,
+                                use_local_knowledge=use_local_knowledge,
+                                use_mcp=False,
+                                provider=provider_name,
+                                model=provider.model,
+                                extra_options=option_meta or None,
                             )
-                            cache_data = {
-                                "content": response.content,
-                                "provider": response.provider,
-                                "model": response.model,
-                                "usage": response.usage,
-                                "raw_response": response.raw_response,
-                            }
-                            self._cache.set(cache_key, cache_data, cache_ttl)
+                            cache_data = self._cache_response_data(response)
+                            self._cache.set(fallback_cache_key, cache_data, cache_ttl)
 
-                        # Switch to working provider for future queries
+                        # Switch to working provider for future queries.
+                        self._close_provider(self.current_provider)
                         self.current_provider = provider
-
-                        # Record analytics for successful fallback (if enabled)
-                        self._record_analytics(
-                            response,
-                            start_time,
-                            cache_hit,
-                            fallback_used,
-                            retry_count,
-                            success=True,
-                        )
+                        self._current_provider_name = provider_name
+                        self._closed = False
 
                         return response
-                except:
+                    self._close_provider(provider)
+                    provider = None
+                except Exception as fallback_error:
+                    last_error = fallback_error
+                    self._close_provider(provider)
                     continue
-
-            # All providers failed - record analytics
-            self._record_analytics(
-                None,
-                start_time,
-                cache_hit,
-                fallback_used,
-                retry_count,
-                success=False,
-                error=e,
-            )
 
             # All providers failed
             raise AllProvidersFailedError(
-                f"All providers failed. Last error: {safe_error_string(e, None)}"
+                "All providers failed. Last error: "
+                f"{safe_error_string(last_error, None)}"
             )
 
     def _record_analytics(
@@ -431,7 +534,13 @@ class LLMClient:
                 ) or response.usage.get("completion_tokens")
 
                 # Calculate actual cost if we have token counts
-                if input_tokens and output_tokens and self._cost_estimator:
+                if (
+                    input_tokens
+                    and output_tokens
+                    and self._cost_estimator
+                    and isinstance(response.provider, str)
+                    and response.provider
+                ):
                     cost_info = self._cost_estimator.estimate_cost(
                         input_tokens, output_tokens, response.provider, response.model
                     )
@@ -451,8 +560,13 @@ class LLMClient:
                     error_category = "other"
 
             # Record the usage (NO query content stored)
+            analytics_provider = (
+                response.provider if response else self.get_current_provider()
+            )
+            if not isinstance(analytics_provider, str) or not analytics_provider:
+                return
             self._usage_tracker.record_usage(
-                provider=response.provider if response else self.get_current_provider(),
+                provider=analytics_provider,
                 model=(
                     response.model
                     if response
@@ -468,7 +582,7 @@ class LLMClient:
                 success=success,
                 error_category=error_category,
             )
-        except Exception as e:
+        except Exception:
             # Never let analytics break the main functionality
             pass
 
@@ -482,13 +596,24 @@ class LLMClient:
             model: Model name (optional)
             api_key: API key (optional)
         """
-        self.current_provider = self._initialize_provider(provider, model, api_key)
+        was_closed = getattr(self, "_closed", False)
+        next_provider = self._initialize_provider(provider, model, api_key)
+        previous_provider = self.current_provider
+        self.current_provider = next_provider
+        self._current_provider_name = str(provider).strip().lower()
+        self._closed = False
+        if not was_closed:
+            self._close_provider(previous_provider)
 
     def get_current_provider(self) -> str:
         """Get name of current provider."""
         if not self.current_provider:
             return "none"
-        return self.current_provider.__class__.__name__.replace("Provider", "").lower()
+        return getattr(
+            self,
+            "_current_provider_name",
+            getattr(self.current_provider, "provider_name", "none"),
+        )
 
     def get_current_model(self) -> str:
         """Get current model name."""
@@ -498,11 +623,14 @@ class LLMClient:
 
     def is_provider_available(self, provider: str) -> bool:
         """Check if a provider is available and configured."""
+        test_provider = None
         try:
             test_provider = self._initialize_provider(provider, None, None)
             return test_provider.is_available()
-        except:
+        except Exception:
             return False
+        finally:
+            self._close_provider(test_provider)
 
     def get_available_providers(self) -> List[str]:
         """Get list of available and configured providers."""
@@ -541,7 +669,12 @@ class LLMClient:
         if not self._cache:
             return False
 
-        cache_key = InMemoryCache.create_cache_key(prompt, cache_context)
+        cache_key = self._query_cache_key(
+            prompt,
+            cache_context,
+            use_local_knowledge=False,
+            use_mcp=False,
+        )
         return self._cache.invalidate(cache_key)
 
     def get_cache_stats(self) -> Optional[Dict[str, Any]]:
@@ -571,7 +704,7 @@ class LLMClient:
         # Get current provider safely
         try:
             self._current_chat_provider = self.get_current_provider()
-        except:
+        except Exception:
             self._current_chat_provider = "none"
 
         # Initialize provider chat session if supported
@@ -684,12 +817,6 @@ class LLMClient:
             # Step 6: Update analytics with new provider info
             new_model = self.get_current_model()
             new_pricing = None
-            # TODO: Re-enable pricing info when analytics module is ready
-            # if self._analytics_enabled and self._cost_estimator:
-            #     from .analytics.price_manager import PROVIDER_PRICING
-            #     provider_key = new_provider.lower()
-            #     if provider_key in PROVIDER_PRICING and new_model in PROVIDER_PRICING[provider_key]:
-            #         new_pricing = PROVIDER_PRICING[provider_key][new_model]
 
             return {
                 "success": True,
@@ -709,11 +836,17 @@ class LLMClient:
         cache_bypass: bool = False,
         tools: Optional[List[Any]] = None,
         use_mcp: bool = False,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        provider_options: Optional[Mapping[str, Any]] = None,
     ) -> LLMResponse:
         """Send message with provider-native conversation context.
 
-        Provider handles all conversation context and history.
-        No local storage - completely privacy-first approach.
+        The provider handles conversation context and history. LLMSwap stores no
+        conversation log; an explicitly enabled cache may retain isolated
+        responses in memory until their TTL expires.
 
         Args:
             message: User message string OR list of conversation messages
@@ -726,36 +859,103 @@ class LLMClient:
         Returns:
             LLMResponse with content, metadata, and usage info
         """
+        provider = self.current_provider
+        if provider is None:
+            raise ConfigurationError("No provider initialized")
+
         # Handle both string messages and conversation history
         if isinstance(message, str):
-            # Single message - convert to conversation format
             messages = [{"role": "user", "content": message}]
         elif isinstance(message, list):
-            # Full conversation history provided
             messages = message
         else:
             raise ValueError("message must be either a string or list of messages")
 
+        policy = getattr(self, "data_policy", None) or DataPolicy()
+        protected_messages = policy.protect_structured(
+            messages, destination=self.get_current_provider()
+        )
+        messages = protected_messages.value
+        if isinstance(message, str):
+            message = messages[0]["content"]
+
         # Merge tools: provided tools + MCP tools (if enabled)
-        all_tools = tools or []
-        if use_mcp and self._mcp_enabled:
+        all_tools = list(tools) if tools else []
+        if use_mcp:
+            if not self._mcp_enabled or not self._mcp_tools:
+                from .mcp.exceptions import MCPError
+
+                raise MCPError("MCP was requested but no MCP tools are registered")
+            chat_with_tools = getattr(provider, "chat_with_tools", None)
+            if not callable(chat_with_tools):
+                from .mcp.exceptions import MCPError
+
+                raise MCPError(
+                    "The selected provider does not support MCP tool calling"
+                )
             # Add MCP tools to available tools
-            for tool_name, tool_info in self._mcp_tools.items():
+            for _tool_name, tool_info in self._mcp_tools.items():
                 all_tools.append(tool_info["definition"])
 
+        normalized_effort = normalize_reasoning_effort(reasoning_effort)
+        option_meta = {
+            k: v
+            for k, v in (
+                ("reasoning_effort", normalized_effort),
+                ("max_tokens", max_tokens),
+                ("temperature", temperature),
+                (
+                    "provider_options",
+                    dict(provider_options) if provider_options else None,
+                ),
+            )
+            if v is not None
+        }
+
+        cache = getattr(self, "_cache", None)
+        cache_key = (
+            self._chat_cache_key(
+                messages,
+                cache_context,
+                all_tools,
+                use_mcp=use_mcp,
+                extra_options=option_meta or None,
+            )
+            if cache
+            else None
+        )
+        if cache and not cache_bypass:
+            cached_data = cache.get(cache_key)
+            if cached_data is not None:
+                return self._response_from_cache(cached_data)
+
         # Always use standard chat method with full conversation history
-        if hasattr(self.current_provider, "chat"):
+        if hasattr(provider, "chat"):
             # Standard chat method - send full conversation history
-            if all_tools and hasattr(self.current_provider, "chat_with_tools"):
+            if all_tools and callable(getattr(provider, "chat_with_tools", None)):
                 # Provider supports tool calling
-                response = self.current_provider.chat_with_tools(messages, all_tools)
+                response = provider.chat_with_tools(messages, all_tools)
             else:
                 # Standard chat without tools
-                response = self.current_provider.chat(messages)
+                chat_opts = filter_supported_option_kwargs(
+                    provider.chat,
+                    reasoning_effort=normalized_effort,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    provider_options=provider_options,
+                )
+                response = provider.chat(messages, **chat_opts)
         else:
             # Fallback: single query (no conversation context)
+            query_opts = filter_supported_option_kwargs(
+                provider.query,
+                reasoning_effort=normalized_effort,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                provider_options=provider_options,
+            )
             if isinstance(message, str):
-                response = self.current_provider.query(message)
+                response = provider.query(message, **query_opts)
             else:
                 # Extract last user message for query fallback
                 last_user_msg = next(
@@ -766,7 +966,7 @@ class LLMClient:
                     ),
                     "",
                 )
-                response = self.current_provider.query(last_user_msg)
+                response = provider.query(last_user_msg, **query_opts)
 
         # Extract tool calls from metadata and expose as direct attribute
         if hasattr(response, "metadata") and response.metadata:
@@ -775,9 +975,15 @@ class LLMClient:
                 # Move tool calls from metadata to direct attribute for easy access
                 response.tool_calls = tool_calls
 
-                # Execute MCP tools if requested and enabled
-                if use_mcp and self._mcp_enabled:
-                    self._handle_mcp_tool_calls(tool_calls, messages, all_tools)
+                # Execution is deliberately separate. Applications and the CLI
+                # must approve a tool call before invoking its handler.
+
+        if cache and self._response_is_cacheable(response):
+            cache.set(
+                cache_key,
+                self._cache_response_data(response),
+                cache_ttl,
+            )
 
         # Update session-specific analytics
         if self._chat_session_active and hasattr(response, "usage") and response.usage:
@@ -815,6 +1021,7 @@ class LLMClient:
         judge: Optional[Any] = None,
         candidate_count: int = 3,
         allow_cross_provider_sharing: bool = False,
+        total_timeout_seconds: float = 120.0,
     ):
         """Produce one cross-checked answer from independent candidate responses.
 
@@ -830,6 +1037,7 @@ class LLMClient:
             judge=judge,
             candidate_count=candidate_count,
             allow_cross_provider_sharing=allow_cross_provider_sharing,
+            total_timeout_seconds=total_timeout_seconds,
         )
 
     def get_usage_stats(self) -> Optional[Dict[str, Any]]:
@@ -860,13 +1068,10 @@ class LLMClient:
         if not self._analytics_enabled or not self._usage_tracker:
             return None
 
-        try:
-            result = self._usage_tracker.get_cost_analysis()
-            if isinstance(result, dict) and "error" in result:
-                return result  # Return the error dict instead of None
+        result = self._usage_tracker.get_cost_analysis(days)
+        if isinstance(result, dict) and "error" in result:
             return result
-        except Exception:
-            return None
+        return result
 
     def get_provider_comparison(
         self, input_tokens: int = 1000, output_tokens: int = 500
@@ -891,30 +1096,11 @@ class LLMClient:
         except Exception:
             return None
 
-    def get_pricing_trends(self, provider: str = None) -> Optional[Dict[str, Any]]:
-        """
-        Get pricing trends for current or specified provider.
-
-        Args:
-            provider: Provider to analyze (defaults to current)
-
-        Returns:
-            Dict with trend analysis or None if analytics disabled
-        """
-        if not self._analytics_enabled:
-            return None
-
-        try:
-            from .analytics.price_manager import PriceManager
-
-            price_manager = PriceManager()
-
-            target_provider = provider or self.get_current_provider()
-            target_model = self.get_current_model()
-
-            return price_manager.analyze_price_trends(target_provider, target_model)
-        except Exception:
-            return None
+    def get_pricing_trends(
+        self, provider: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Deprecated: legacy local pricing tracker was removed in v6.0.0."""
+        return None
 
     def export_analytics(self, output_file: str, format: str = "json", days: int = 30):
         """
@@ -931,52 +1117,11 @@ class LLMClient:
         if not self._analytics_enabled or not self._usage_tracker:
             return None
 
-        try:
-            return self._usage_tracker.export_data(output_file, format, days)
-        except Exception:
-            return None
+        return self._usage_tracker.export_usage_report(output_file, format, days)
 
     # ========================================================================
     # MCP Integration (v5.3.0)
     # ========================================================================
-
-    def _handle_mcp_tool_calls(
-        self, tool_calls: List[Any], messages: List[Dict[str, Any]], tools: List[Any]
-    ) -> None:
-        """
-        Handle tool calls from LLM - execute MCP tools if applicable.
-
-        Args:
-            tool_calls: Tool calls from LLM response
-            messages: Conversation messages
-            tools: Available tools
-        """
-        for tool_call in tool_calls:
-            tool_name = (
-                tool_call.get("name")
-                if isinstance(tool_call, dict)
-                else getattr(tool_call, "name", None)
-            )
-            tool_args = (
-                tool_call.get("arguments", {})
-                if isinstance(tool_call, dict)
-                else getattr(tool_call, "arguments", {})
-            )
-
-            # Check if this is an MCP tool
-            if tool_name in self._mcp_tools:
-                tool_info = self._mcp_tools[tool_name]
-
-                try:
-                    # Execute the MCP tool
-                    result = tool_info["handler"](tool_args)
-
-                    # Store result in metadata (optional - for future multi-turn conversations)
-                    # The provider may handle this differently
-
-                except Exception as e:
-                    # Log error but don't fail the entire response
-                    pass
 
     def add_mcp_server(
         self,
@@ -985,6 +1130,7 @@ class LLMClient:
         command: Optional[List[str]] = None,
         headers: Optional[Dict[str, str]] = None,
         transport: str = "auto",
+        allow_private_network: bool = False,
     ) -> None:
         """
         Add an MCP server for tool discovery and execution.
@@ -1014,10 +1160,12 @@ class LLMClient:
                 command=["python", "db_mcp_server.py"]
             )
         """
+        from .execution import _validate_server_name
         from .mcp import MCPClient
         from .mcp.exceptions import MCPError
 
         # Validate inputs
+        name = _validate_server_name(name)
         if name in self._mcp_servers:
             raise ValueError(f"MCP server '{name}' already exists")
 
@@ -1027,9 +1175,13 @@ class LLMClient:
         if url and command:
             raise ValueError("Cannot provide both 'url' and 'command'")
 
+        mcp_client = None
+        mcp_transport: Any
         try:
             # Create MCP client
-            mcp_client = MCPClient(client_name="llmswap", client_version="5.7.0")
+            from ._version import __version__
+
+            mcp_client = MCPClient(client_name="llmswap", client_version=__version__)
 
             # Connect based on transport type
             if command:
@@ -1047,20 +1199,26 @@ class LLMClient:
                 if transport == "sse":
                     from .mcp.transports import SSETransport
 
-                    mcp_transport = SSETransport(url, headers=headers)
-                    mcp_transport.connect()
-                    # Set transport on client
+                    mcp_transport = SSETransport(
+                        url,
+                        headers=headers,
+                        allow_private_network=allow_private_network,
+                    )
                     mcp_client.transport = mcp_transport
-                    mcp_client._initialized = True
+                    mcp_transport.connect()
+                    mcp_client._initialize()
 
                 elif transport == "http":
                     from .mcp.transports import HTTPTransport
 
-                    mcp_transport = HTTPTransport(url, headers=headers)
-                    mcp_transport.connect()
-                    # Set transport on client
+                    mcp_transport = HTTPTransport(
+                        url,
+                        headers=headers,
+                        allow_private_network=allow_private_network,
+                    )
                     mcp_client.transport = mcp_transport
-                    mcp_client._initialized = True
+                    mcp_transport.connect()
+                    mcp_client._initialize()
 
                 else:
                     raise ValueError(f"Invalid transport: {transport}")
@@ -1073,10 +1231,30 @@ class LLMClient:
 
             self._mcp_enabled = True
 
-        except MCPError as e:
+        except MCPError:
+            rejected = self._mcp_servers.pop(name, None) or mcp_client
+            if rejected is not None:
+                try:
+                    rejected.close()
+                except Exception as close_error:
+                    logger.warning(
+                        "Failed to close rejected MCP server %s (%s)",
+                        name,
+                        type(close_error).__name__,
+                    )
             raise
-        except Exception as e:
-            raise MCPError(f"Failed to add MCP server '{name}': {e}")
+        except Exception:
+            rejected = self._mcp_servers.pop(name, None) or mcp_client
+            if rejected is not None:
+                try:
+                    rejected.close()
+                except Exception as close_error:
+                    logger.warning(
+                        "Failed to close rejected MCP server %s (%s)",
+                        name,
+                        type(close_error).__name__,
+                    )
+            raise MCPError(f"Failed to add MCP server '{name}'") from None
 
     def _discover_mcp_tools(self, server_name: str) -> None:
         """
@@ -1085,6 +1263,12 @@ class LLMClient:
         Args:
             server_name: Name of the MCP server
         """
+        from .execution import (
+            MCPToolDefinition,
+            _canonical_json,
+            _CanonicalJSONLimitError,
+        )
+        from .mcp.exceptions import MCPError
         from .tools.schema import Tool
 
         mcp_client = self._mcp_servers.get(server_name)
@@ -1092,39 +1276,126 @@ class LLMClient:
             return
 
         try:
-            # Get tools from MCP server
             mcp_tools = mcp_client.list_tools()
+        except Exception:
+            raise MCPError(
+                f"Failed to discover tools from MCP server '{server_name}'"
+            ) from None
 
-            # Convert each MCP tool to llmswap Tool format
-            for mcp_tool in mcp_tools:
+        if len(mcp_tools) > self.MAX_MCP_DISCOVERED_TOOLS:
+            raise MCPError("MCP discovery exceeded the tool limit")
+
+        occupied_names = set(self._mcp_tools)
+        suffix_counters: Dict[str, int] = {}
+        pending_tools: Dict[str, Dict[str, Any]] = {}
+        discovery_bytes = 0
+
+        for index, mcp_tool in enumerate(mcp_tools):
+            try:
+                encoded_tool = _canonical_json(
+                    mcp_tool,
+                    "MCP tool",
+                    max_bytes=self.MAX_MCP_TOOL_BYTES,
+                ).encode("utf-8")
+            except _CanonicalJSONLimitError:
+                raise MCPError("MCP discovery contained an oversized tool") from None
+            except (TypeError, ValueError, RecursionError):
+                raise MCPError("MCP discovery contained an unmeasurable tool") from None
+            if discovery_bytes + len(encoded_tool) > self.MAX_MCP_DISCOVERY_BYTES:
+                raise MCPError("MCP discovery exceeded the byte limit")
+            discovery_bytes += len(encoded_tool)
+
+            try:
                 tool_name = mcp_tool.get("name")
-                if not tool_name:
-                    continue
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    raise ValueError("missing tool name")
 
-                # Create Tool object
+                registered_name = self._available_mcp_tool_name(
+                    server_name,
+                    tool_name,
+                    occupied_names=occupied_names,
+                    suffix_counters=suffix_counters,
+                )
+                execution_definition = MCPToolDefinition.from_mcp_tool(
+                    server=server_name,
+                    registered_name=registered_name,
+                    raw_tool=mcp_tool,
+                )
+                input_schema = execution_definition.input_schema
+                parameters = input_schema.get("properties", {})
+                required = input_schema.get("required", [])
+                if not isinstance(parameters, dict) or not isinstance(required, list):
+                    raise ValueError("legacy provider tool shape is unsupported")
                 tool = Tool(
-                    name=tool_name,
-                    description=mcp_tool.get("description", ""),
-                    parameters=mcp_tool.get("inputSchema", {}).get("properties", {}),
-                    required=mcp_tool.get("inputSchema", {}).get("required", []),
+                    name=registered_name,
+                    description=execution_definition.description,
+                    parameters=parameters,
+                    required=required,
+                    input_schema=input_schema,
+                )
+                pending_tools[registered_name] = {
+                    "server": server_name,
+                    "remote_name": tool_name,
+                    "definition": tool,
+                    "mcp_tool": json.loads(encoded_tool),
+                    "execution_definition": execution_definition,
+                }
+                occupied_names.add(registered_name)
+            except Exception as error:
+                logger.warning(
+                    "Skipped malformed MCP tool from %s at index %d (%s)",
+                    server_name,
+                    index,
+                    type(error).__name__,
                 )
 
-                # Store tool with handler
-                self._mcp_tools[tool_name] = {
-                    "server": server_name,
-                    "definition": tool,
-                    "mcp_tool": mcp_tool,
-                    "handler": lambda args, srv=server_name, tn=tool_name: self._execute_mcp_tool(
-                        srv, tn, args
-                    ),
-                }
+        updated_tools = dict(self._mcp_tools)
+        updated_tools.update(pending_tools)
+        self._mcp_tools = updated_tools
 
-        except Exception as e:
-            # Log but don't fail - partial tool discovery is okay
-            pass
+    def _available_mcp_tool_name(
+        self,
+        server_name: str,
+        remote_name: str,
+        *,
+        occupied_names: Optional[set] = None,
+        suffix_counters: Optional[Dict[str, int]] = None,
+    ) -> str:
+        """Return a deterministic provider-safe alias without shadowing a tool."""
+        occupied = set(self._mcp_tools) if occupied_names is None else occupied_names
+        counters = {} if suffix_counters is None else suffix_counters
+        sanitized_tool = re.sub(r"[^A-Za-z0-9_]", "_", remote_name).strip("_")
+        if not sanitized_tool:
+            sanitized_tool = "mcp_tool"
+        candidate = self._bounded_mcp_tool_name(sanitized_tool)
+        if candidate in occupied:
+            sanitized_server = re.sub(r"[^A-Za-z0-9_]", "_", server_name).strip("_")
+            candidate = self._bounded_mcp_tool_name(
+                f"{sanitized_server or 'mcp'}__{sanitized_tool}"
+            )
+        base = candidate
+        suffix = counters.get(base, 2)
+        while candidate in occupied:
+            candidate = self._bounded_mcp_tool_name(f"{base}__{suffix}")
+            suffix += 1
+        counters[base] = suffix
+        return candidate
+
+    @staticmethod
+    def _bounded_mcp_tool_name(name: str) -> str:
+        """Fit an alias into the common 64-character provider limit."""
+        if len(name) <= 64:
+            return name
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+        return f"{name[:51]}_{digest}"
 
     def _execute_mcp_tool(
-        self, server_name: str, tool_name: str, arguments: Dict[str, Any]
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        timeout: Optional[float] = None,
+        expected_client=None,
     ) -> Any:
         """
         Execute a tool on an MCP server.
@@ -1137,17 +1408,182 @@ class LLMClient:
         Returns:
             Tool execution result
         """
-        from .mcp.exceptions import MCPError
+        from .mcp.exceptions import MCPError, MCPToolDeniedError
 
         mcp_client = self._mcp_servers.get(server_name)
         if not mcp_client:
             raise MCPError(f"MCP server '{server_name}' not found")
+        if expected_client is not None:
+            if mcp_client is not expected_client:
+                raise MCPToolDeniedError(tool_name, "dispatch_target_changed")
+            # Dispatch through the captured connection even if another thread
+            # changes the registry after the identity check above.
+            mcp_client = expected_client
 
         try:
-            result = mcp_client.call_tool(tool_name, arguments)
+            result = mcp_client.call_tool(tool_name, arguments, timeout=timeout)
             return result
-        except Exception as e:
-            raise MCPError(f"Tool execution failed: {e}")
+        except Exception as error:
+            raise MCPError(f"Tool execution failed ({type(error).__name__})") from None
+
+    def prepare_mcp_tool_call(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        *,
+        invocation_id: Optional[str] = None,
+    ):
+        """Create and validate an immutable MCP invocation without executing it."""
+        from .execution import ExecutionGuard, MCPToolDefinition
+        from .mcp.exceptions import MCPError
+
+        if tool_name not in self._mcp_tools:
+            raise MCPError(f"MCP tool '{tool_name}' not found")
+        tool_info = self._mcp_tools[tool_name]
+        server_client = getattr(self, "_mcp_servers", {}).get(tool_info["server"])
+        if getattr(server_client, "tools_stale", False):
+            from .mcp.exceptions import MCPToolDeniedError
+
+            raise MCPToolDeniedError(tool_name, "tool_definition_stale")
+        definition = tool_info.get("execution_definition")
+        if definition is None:
+            legacy = tool_info["definition"]
+            definition = MCPToolDefinition.from_mcp_tool(
+                server=tool_info["server"],
+                registered_name=tool_name,
+                raw_tool={
+                    "name": tool_info["remote_name"],
+                    "description": legacy.description,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": legacy.parameters,
+                        "required": legacy.required,
+                        "additionalProperties": False,
+                    },
+                },
+            )
+        guard = getattr(self, "_execution_guard", None)
+        if guard is None:
+            guard = ExecutionGuard()
+            self._execution_guard = guard
+        return guard.prepare(definition, arguments, invocation_id=invocation_id)
+
+    def execute_mcp_invocation(
+        self,
+        invocation,
+        *,
+        approved: bool = False,
+        policy=None,
+        approval_handler: Optional[Callable[[Any], bool]] = None,
+        event_handler: Optional[Callable[[Any], None]] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Authorize and execute one previously prepared immutable invocation."""
+        from .execution import ExecutionGuard
+        from .mcp.exceptions import MCPToolDeniedError
+
+        def definition_is_current() -> bool:
+            current = self._mcp_tools.get(invocation.tool.registered_name)
+            server_client = getattr(self, "_mcp_servers", {}).get(
+                invocation.tool.server
+            )
+            current_definition = (
+                current.get("execution_definition") if current else None
+            )
+            return bool(
+                current is not None
+                and not getattr(server_client, "tools_stale", False)
+                and current["server"] == invocation.tool.server
+                and current["remote_name"] == invocation.tool.remote_name
+                and (
+                    current_definition is None
+                    or current_definition.definition_digest
+                    == invocation.tool.definition_digest
+                )
+            )
+
+        if not definition_is_current():
+            raise MCPToolDeniedError(
+                invocation.tool.registered_name, "tool_definition_changed"
+            )
+
+        server_registry = getattr(self, "_mcp_servers", None)
+        track_server_identity = (
+            isinstance(server_registry, dict)
+            and invocation.tool.server in server_registry
+        )
+        expected_server_client = None
+        if track_server_identity and isinstance(server_registry, dict):
+            expected_server_client = server_registry.get(invocation.tool.server)
+
+        guard = getattr(self, "_execution_guard", None)
+        if guard is None:
+            guard = ExecutionGuard()
+            self._execution_guard = guard
+
+        def dispatch(server, remote_name, args, call_timeout):
+            current_servers = getattr(self, "_mcp_servers", None)
+            if not definition_is_current() or (
+                track_server_identity
+                and (
+                    not isinstance(current_servers, dict)
+                    or current_servers.get(server) is not expected_server_client
+                )
+            ):
+                raise MCPToolDeniedError(
+                    invocation.tool.registered_name, "dispatch_target_changed"
+                )
+            if track_server_identity:
+                return self._execute_mcp_tool(
+                    server,
+                    remote_name,
+                    args,
+                    timeout=call_timeout,
+                    expected_client=expected_server_client,
+                )
+            return self._execute_mcp_tool(
+                server, remote_name, args, timeout=call_timeout
+            )
+
+        return guard.execute(
+            invocation,
+            dispatch,
+            policy=policy,
+            approval_handler=approval_handler,
+            approved=approved,
+            event_handler=event_handler,
+            timeout=timeout,
+        )
+
+    def execute_mcp_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        approved: bool = False,
+        policy=None,
+        approval_handler: Optional[Callable[[Any], bool]] = None,
+        event_handler: Optional[Callable[[Any], None]] = None,
+        invocation_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Validate, authorize, and execute one discovered MCP tool.
+
+        ``approved=True`` remains as a one-call compatibility path. New code can
+        pass an approval callback and deterministic policy; a hard policy denial
+        can never be overridden by either approval mechanism.
+        """
+        invocation = self.prepare_mcp_tool_call(
+            tool_name, arguments, invocation_id=invocation_id
+        )
+        return self.execute_mcp_invocation(
+            invocation,
+            approved=approved,
+            policy=policy,
+            approval_handler=approval_handler,
+            event_handler=event_handler,
+            timeout=timeout,
+        )
 
     def list_mcp_servers(self) -> List[str]:
         """
@@ -1170,20 +1606,35 @@ class LLMClient:
         """
         tools = []
 
-        for tool_name, tool_info in self._mcp_tools.items():
+        for _tool_name, tool_info in self._mcp_tools.items():
             if server_name and tool_info["server"] != server_name:
                 continue
 
             tool = tool_info["definition"]
-            tools.append(
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "server": tool_info["server"],
-                    "parameters": tool.parameters,
-                    "required": tool.required,
-                }
-            )
+            record = {
+                "name": tool.name,
+                "description": tool.description,
+                "server": tool_info["server"],
+                "parameters": tool.parameters,
+                "required": tool.required,
+            }
+            execution_definition = tool_info.get("execution_definition")
+            if execution_definition is not None:
+                complete = execution_definition.to_dict()
+                record.update(
+                    {
+                        "remoteName": complete["remoteName"],
+                        "inputSchema": complete["inputSchema"],
+                        "annotations": complete["annotations"],
+                        "definitionDigest": complete["definitionDigest"],
+                    }
+                )
+                if "outputSchema" in complete:
+                    record["outputSchema"] = complete["outputSchema"]
+                for key in ("title", "icons", "_meta"):
+                    if key in complete:
+                        record[key] = complete[key]
+            tools.append(record)
 
         return tools
 
@@ -1201,8 +1652,10 @@ class LLMClient:
         mcp_client = self._mcp_servers[name]
         try:
             mcp_client.close()
-        except:
-            pass
+        except Exception as error:
+            logger.warning(
+                "Failed to close MCP server %s (%s)", name, type(error).__name__
+            )
 
         # Remove server
         del self._mcp_servers[name]
@@ -1370,8 +1823,9 @@ class LLMClient:
             # Preserve the SDK response parts. Gemini 3 thought signatures are
             # attached to these parts and must survive a tool round-trip.
             raw_response = None
-            if original_response and getattr(original_response, "metadata", None):
-                raw_response = original_response.metadata.get("raw_response")
+            metadata = getattr(original_response, "metadata", None)
+            if isinstance(metadata, dict):
+                raw_response = metadata.get("raw_response")
             if (
                 raw_response
                 and getattr(raw_response, "candidates", None)
@@ -1421,7 +1875,7 @@ class LLMClient:
                         import json
 
                         result_obj = json.loads(result_content)
-                    except:
+                    except Exception:
                         result_obj = {"result": result_content}
                 else:
                     result_obj = result_content

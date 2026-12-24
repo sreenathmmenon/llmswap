@@ -4,8 +4,12 @@ Base Transport Interface
 Abstract base class for all MCP transports.
 """
 
+import json
+import math
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
+from ..exceptions import MCPTransportError
 
 
 class BaseTransport(ABC):
@@ -29,10 +33,11 @@ class BaseTransport(ABC):
         Raises:
             MCPConnectionError: If connection fails
         """
-        pass
 
     @abstractmethod
-    def send_message(self, message: Dict[str, Any]) -> None:
+    def send_message(
+        self, message: Dict[str, Any], timeout: Optional[float] = None
+    ) -> None:
         """
         Send message to MCP server
 
@@ -42,7 +47,6 @@ class BaseTransport(ABC):
         Raises:
             MCPTransportError: If send fails
         """
-        pass
 
     @abstractmethod
     def receive_message(self, timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -59,12 +63,10 @@ class BaseTransport(ABC):
             MCPTimeoutError: If timeout exceeded
             MCPTransportError: If receive fails
         """
-        pass
 
     @abstractmethod
     def close(self) -> None:
         """Close connection to MCP server"""
-        pass
 
     @abstractmethod
     def is_healthy(self) -> bool:
@@ -74,11 +76,38 @@ class BaseTransport(ABC):
         Returns:
             True if connection is healthy, False otherwise
         """
-        pass
 
     def is_connected(self) -> bool:
         """Check if transport is connected"""
         return self._connected
+
+    def _operation_timeout(self, timeout: Optional[float]) -> float:
+        value = self.timeout if timeout is None else timeout
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError("timeout must be a positive finite number")
+        return float(value)
+
+    @staticmethod
+    def _serialize_message(message: Dict[str, Any], max_bytes: int) -> bytes:
+        try:
+            data = json.dumps(
+                message,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise MCPTransportError(
+                f"MCP message serialization failed ({type(error).__name__})"
+            ) from None
+        if len(data) > max_bytes:
+            raise MCPTransportError("MCP outbound message exceeded the size limit")
+        return data
 
     def __enter__(self):
         """Context manager entry"""

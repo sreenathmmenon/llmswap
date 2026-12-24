@@ -18,21 +18,21 @@ Usage:
 
 import sys
 from pathlib import Path
-import chromadb
-from chromadb.utils import embedding_functions
-from PyPDF2 import PdfReader
+
 from llmswap import LLMClient
 
 
 def load_pdf(pdf_path: str) -> list[str]:
     """Extract text from PDF and split into chunks."""
+    from PyPDF2 import PdfReader
+
     reader = PdfReader(pdf_path)
 
     chunks = []
     for page_num, page in enumerate(reader.pages):
         text = page.extract_text()
         # Split into paragraphs
-        paragraphs = [p.strip() for p in text.split('\n\n') if p.strip()]
+        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
 
         # Add page context to each chunk
         for para in paragraphs:
@@ -43,6 +43,9 @@ def load_pdf(pdf_path: str) -> list[str]:
 
 def create_vector_db(chunks: list[str], collection_name: str = "documents"):
     """Create ChromaDB collection and add document chunks."""
+    import chromadb
+    from chromadb.utils import embedding_functions
+
     client = chromadb.Client()
 
     # Use default embedding function
@@ -50,28 +53,21 @@ def create_vector_db(chunks: list[str], collection_name: str = "documents"):
 
     # Create collection
     collection = client.get_or_create_collection(
-        name=collection_name,
-        embedding_function=embedding_fn
+        name=collection_name, embedding_function=embedding_fn
     )
 
     # Add documents
-    collection.add(
-        documents=chunks,
-        ids=[f"chunk_{i}" for i in range(len(chunks))]
-    )
+    collection.add(documents=chunks, ids=[f"chunk_{i}" for i in range(len(chunks))])
 
     return collection
 
 
 def search_documents(collection, query: str, n_results: int = 3) -> str:
     """Search vector DB and return relevant context."""
-    results = collection.query(
-        query_texts=[query],
-        n_results=n_results
-    )
+    results = collection.query(query_texts=[query], n_results=n_results)
 
     # Combine top results
-    context = "\n\n".join(results['documents'][0])
+    context = "\n\n".join(results["documents"][0])
     return context
 
 
@@ -115,8 +111,10 @@ Question: {question}
 Answer:"""
 
     print("🤖 Querying LLM...")
-    client = LLMClient(provider="anthropic")  # or "openai", "gemini"
-    response = client.query(prompt)
+    with LLMClient(
+        provider="anthropic", fallback=False, workspace_enabled=False
+    ) as client:
+        response = client.query(prompt)
 
     print(f"\n✨ Answer:\n{response.content}\n")
 

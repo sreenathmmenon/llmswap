@@ -1,0 +1,18 @@
+config_version: 2
+provider:
+  default: sarvam
+  fallback_order:
+    - sarvam
+    - xai
+    - ollama
+  models:
+    sarvam: customer-v57-sarvam
+    xai: customer-v57-xai
+    ollama: customer-v57-local:latest
+chat:
+  context_limit: 73
+security:
+  data_policy: local_only
+  mcp:
+    approve_tools: false
+    inherit_environment: false
