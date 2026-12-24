@@ -64,7 +64,7 @@ dependencies = [
 anthropic = ["anthropic>=0.49.0"]
 openai = ["openai>=1.68.0"]
 gemini = ["google-genai>=1.10.0"]
-groq = ["groq>=0.18.0"]
+groq = ["groq>=1.7.0"]
 cohere = ["cohere>=5.16.0"]
 watsonx = ["ibm-watsonx-ai>=1.2.0"]
 mcp = ["mcp>=1.6.0"]
@@ -78,7 +78,7 @@ all = [
     "anthropic>=0.49.0",
     "openai>=1.68.0",
     "google-genai>=1.10.0",
-    "groq>=0.18.0",
+    "groq>=1.7.0",
     "cohere>=5.16.0",
     "ibm-watsonx-ai>=1.2.0",
     "mcp>=1.6.0",
