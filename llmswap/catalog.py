@@ -746,7 +746,15 @@ def check_model_lifecycle(
         meta = models_map[concrete_model]
         if isinstance(meta, dict):
             status = str(meta.get("status") or "active").lower()
-            if status in {"deprecated", "retired", "preview", "active"}:
+            source = str(meta.get("source", "runtime_discovery"))
+            builtin_dep = BUILTIN_DEPRECATIONS.get(canonical, {}).get(concrete_model)
+            # Raw provider /v1/models discovery rarely includes deprecation dates;
+            # never let an unannotated "active" entry mask a known deprecation/retirement.
+            if not (
+                status == "active"
+                and builtin_dep is not None
+                and source == "runtime_discovery"
+            ) and status in {"deprecated", "retired", "preview", "active"}:
                 return ModelLifecycleInfo(
                     provider=canonical,
                     model=concrete_model,
@@ -754,7 +762,7 @@ def check_model_lifecycle(
                     sunset_date=meta.get("sunset_date"),
                     replacement=meta.get("replacement"),
                     note=meta.get("note"),
-                    source=str(meta.get("source", "runtime_discovery")),
+                    source=source,
                 )
 
     # 2. Built-in audited deprecation schedule

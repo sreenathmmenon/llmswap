@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, Mapping, Optional
 
 from .capabilities import (
+    adapt_anthropic_sdk_kwargs,
     build_anthropic_kwargs,
     build_cohere_kwargs,
     build_gemini_config_kwargs,
@@ -594,11 +595,15 @@ class AnthropicProvider(BaseProvider):
                 reasoning_effort=reasoning_effort,
                 provider_options=provider_options,
             )
-            response = self.client.messages.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                **extra_kwargs,
+            sdk_kwargs = adapt_anthropic_sdk_kwargs(
+                self.client.messages.create,
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    **extra_kwargs,
+                },
             )
+            response = self.client.messages.create(**sdk_kwargs)
 
             latency = time.time() - start_time
             content = _response_text(response.content)
@@ -674,7 +679,10 @@ class AnthropicProvider(BaseProvider):
             }
             if system_prompt is not None:
                 create_kwargs["system"] = system_prompt
-            response = self.client.messages.create(**create_kwargs)
+            sdk_kwargs = adapt_anthropic_sdk_kwargs(
+                self.client.messages.create, create_kwargs
+            )
+            response = self.client.messages.create(**sdk_kwargs)
 
             latency = time.time() - start_time
             content = _response_text(response.content)

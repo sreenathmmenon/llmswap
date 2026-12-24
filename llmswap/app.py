@@ -131,6 +131,7 @@ def cmd_ask(args):
     try:
         client = LLMClient(
             provider=args.provider or "auto",
+            model=getattr(args, "model", None),
             cache_enabled=not args.no_cache,
             data_policy=getattr(args, "data_policy", None),
         )
@@ -247,6 +248,7 @@ def cmd_chat(args):
     try:
         client = LLMClient(
             provider=args.provider or "auto",
+            model=getattr(args, "model", None),
             cache_enabled=not args.no_cache,
             data_policy=getattr(args, "data_policy", None),
         )
@@ -1199,6 +1201,10 @@ Examples:
     # ask command
     ask_parser = subparsers.add_parser("ask", help="Ask a quick question")
     ask_parser.add_argument("question", help="Question to ask")
+    ask_parser.add_argument(
+        "--model",
+        help="Model name or logical tier alias (e.g. @fast, @flagship)",
+    )
     ask_parser.add_argument(
         "--reasoning-effort",
         choices=["none", "minimal", "low", "medium", "high", "max"],

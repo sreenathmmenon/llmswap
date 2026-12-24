@@ -2,6 +2,15 @@
 
 All notable changes to LLMSwap are documented in this file.
 
+## [6.0.2] - 2026-12-24
+
+### Bug Fixes (Live End-User Verification)
+* Fixed `AnthropicProvider` and `AsyncAnthropicProvider` passing `output_config` (and Day-0 `provider_options`) on older supported Anthropic SDK releases (such as `anthropic==0.49.0`) by routing parameters absent from `messages.create()` into `extra_body` via `adapt_anthropic_sdk_kwargs()`.
+* Fixed IPv6 loopback (`::1`) validation order in `validate_network_address()` so explicit loopback endpoints (such as local Ollama `http://localhost:11434` on macOS/IPv6) are no longer falsely rejected as reserved addresses, while keeping implicit loopback rebinding, unspecified, link-local, cloud metadata, and reserved ranges strictly blocked.
+* Updated `llmswap doctor` to recommend exact optional extras (`pip install "llmswap[anthropic]"`, `llmswap[gemini]`, `llmswap[cohere]`, `llmswap[watsonx]`) and skip live API probes when a provider's optional SDK is missing instead of misclassifying `sdk_missing` as `invalid_key`; aligned `verify_provider()` to classify missing-SDK errors as `sdk_missing`.
+* Added `--model` support (including `@fast`/`@flagship` aliases) to `llmswap ask` and forwarded explicit `model` selection through `LLMClient(provider="auto", model=...)`.
+* Preserved built-in deprecation and retirement lifecycle notices in `check_model_lifecycle()` when raw provider `/v1/models` discovery (`llmswap models sync`) caches an unannotated `active` entry for a known deprecated model.
+
 ## [6.0.1] - 2026-12-24
 
 ### Documentation, Packaging Metadata, and Security Spec Clarity

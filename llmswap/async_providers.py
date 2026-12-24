@@ -10,6 +10,7 @@ from contextlib import suppress
 from typing import Any, AsyncIterator, Mapping, Optional
 
 from .capabilities import (
+    adapt_anthropic_sdk_kwargs,
     build_anthropic_kwargs,
     build_cohere_kwargs,
     build_gemini_config_kwargs,
@@ -228,11 +229,15 @@ class AsyncAnthropicProvider(AsyncBaseProvider):
                 reasoning_effort=reasoning_effort,
                 provider_options=provider_options,
             )
-            response = await self.client.messages.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                **req_kwargs,
+            sdk_kwargs = adapt_anthropic_sdk_kwargs(
+                self.client.messages.create,
+                {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    **req_kwargs,
+                },
             )
+            response = await self.client.messages.create(**sdk_kwargs)
 
             latency = time.time() - start_time
             content = _response_text(response.content)

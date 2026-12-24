@@ -432,14 +432,14 @@ def validate_network_address(
             )
         if address.is_unspecified or address.is_multicast or address.is_link_local:
             raise error_cls(f"Unsafe {context} destination")
-        if getattr(address, "is_reserved", False):
-            raise error_cls(f"Reserved {context} destination")
         if address.is_loopback:
             if not explicit_loopback:
                 raise error_cls(
                     f"Host unexpectedly resolved to loopback for {context} destination"
                 )
             continue
+        if getattr(address, "is_reserved", False):
+            raise error_cls(f"Reserved {context} destination")
         if address.is_private:
             if not allow_private_network:
                 raise error_cls(

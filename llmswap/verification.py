@@ -170,12 +170,21 @@ def verify_provider(provider_name: str, timeout: int = 10) -> Dict[str, Any]:
             result["status"] = "verified"
 
     except ConfigurationError as e:
-        result["status"] = "invalid_key"
-        result["error"] = {
-            "type": "AuthenticationError",
-            "code": 401,
-            "message": str(e),
-        }
+        msg = str(e)
+        lowered = msg.lower()
+        if "not installed" in lowered or "pip install" in lowered:
+            result["status"] = "sdk_missing"
+            result["error"] = {
+                "type": "ConfigurationError",
+                "message": safe_error_string(e),
+            }
+        else:
+            result["status"] = "invalid_key"
+            result["error"] = {
+                "type": "AuthenticationError",
+                "code": 401,
+                "message": safe_error_string(e),
+            }
     except ProviderError as e:
         error_str = str(e).lower()
 

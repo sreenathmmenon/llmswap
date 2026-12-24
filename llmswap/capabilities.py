@@ -343,6 +343,35 @@ def build_anthropic_kwargs(
     return kwargs
 
 
+def adapt_anthropic_sdk_kwargs(
+    create_fn: Any,
+    kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Route kwargs unsupported by older Anthropic SDK versions via extra_body."""
+    out = dict(kwargs)
+    try:
+        sig = inspect.signature(create_fn)
+    except (TypeError, ValueError):
+        return out
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return out
+    if "extra_body" not in sig.parameters:
+        return out
+
+    accepted = set(sig.parameters)
+    overflow: dict[str, Any] = {}
+    for key in list(out):
+        if key not in accepted:
+            overflow[key] = out.pop(key)
+    if overflow:
+        existing = out.get("extra_body")
+        merged = dict(existing) if isinstance(existing, Mapping) else {}
+        for key, value in overflow.items():
+            merged.setdefault(key, value)
+        out["extra_body"] = merged
+    return out
+
+
 def build_gemini_config_kwargs(
     *,
     system_instruction: Optional[str] = None,
@@ -584,6 +613,7 @@ def merge_provider_options(
 __all__ = [
     "RequestOptions",
     "VALID_REASONING_EFFORTS",
+    "adapt_anthropic_sdk_kwargs",
     "build_anthropic_kwargs",
     "build_cohere_kwargs",
     "build_gemini_config_kwargs",

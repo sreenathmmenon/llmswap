@@ -30,6 +30,13 @@ PROVIDER_MODULES = {
     "sarvam": "httpx",
 }
 
+PROVIDER_EXTRAS = {
+    "anthropic": "anthropic",
+    "gemini": "gemini",
+    "cohere": "cohere",
+    "watsonx": "watsonx",
+}
+
 
 def _load_env_files() -> List[str]:
     """Load only explicitly supported project and home environment values."""
@@ -136,20 +143,22 @@ def diagnose(
         if missing_env and provider:
             recommendations.append(f"Set {', '.join(missing_env)} to use {name}.")
         if not package_installed and (provider or configured):
-            install_target = "llmswap[watsonx]" if name == "watsonx" else "llmswap"
+            extra = PROVIDER_EXTRAS.get(name)
+            install_target = f"llmswap[{extra}]" if extra else "llmswap"
             recommendations.append(
-                f"Install {install_target} to add the {name} runtime dependency."
+                f'Install "{install_target}" (pip install "{install_target}") to add the {name} runtime dependency.'
             )
 
     live_results = []
     if live:
         from .verification import verify_provider
 
-        live_names = (
-            selected_names
-            if provider
-            else [item["name"] for item in providers if item["credentials_configured"]]
-        )
+        live_names = [
+            item["name"]
+            for item in providers
+            if item["sdk_installed"]
+            and (provider is not None or item["credentials_configured"])
+        ]
         for name in live_names:
             result = verify_provider(name, timeout=timeout)
             live_results.append(result)

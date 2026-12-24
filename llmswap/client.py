@@ -102,17 +102,17 @@ class LLMClient:
         self._execution_guard = ExecutionGuard()
 
         if provider == "auto":
-            self.current_provider = self._detect_available_provider()
+            self.current_provider = self._detect_available_provider(model=model)
         else:
             self.current_provider = self._initialize_provider(provider, model, api_key)
             self._current_provider_name = str(provider).strip().lower()
 
-    def _detect_available_provider(self):
+    def _detect_available_provider(self, model: Optional[str] = None):
         """Auto-detect first available provider based on environment variables."""
         for provider_name in self.provider_order:
             provider = None
             try:
-                provider = self._initialize_provider(provider_name)
+                provider = self._initialize_provider(provider_name, model)
                 if provider.is_available():
                     self._current_provider_name = provider_name
                     return provider
