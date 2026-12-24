@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test Python ${{ matrix.python-version }}
@@ -27,18 +31,24 @@ jobs:
     
     - name: Install dependencies
       run: |
-        python -m pip install --upgrade pip
+        python -m pip install --upgrade pip setuptools
         pip install -e ".[all,dev]"
-        pip install ruff
-    
+        pip install ruff bandit pip-audit
+
     - name: Lint with ruff
       run: |
         # Block syntax/name errors while broader legacy lint is ratcheted down.
         ruff check --select E9,F63,F7,F82,F401,F402,F541,F841,E722,B023,RUF012 llmswap/ tests/ examples/ enterprise_evaluation.py
-    
+
     - name: Format check with black
       run: |
         black --check llmswap/ tests/ examples/ enterprise_evaluation.py
+
+    - name: Security scan (bandit and pip-audit)
+      if: matrix.python-version == '3.11'
+      run: |
+        bandit -q -r llmswap/ examples/ enterprise_evaluation.py -ll
+        pip-audit --local
     
     - name: Run tests
       run: |
