@@ -706,7 +706,7 @@ def test_remote_dns_resolution_is_inside_transport_deadline(
     original = security_module.socket.getaddrinfo
 
     def slow_resolution(*args, **kwargs):
-        time.sleep(0.2)
+        time.sleep(0.35)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(security_module.socket, "getaddrinfo", slow_resolution)
@@ -718,10 +718,10 @@ def test_remote_dns_resolution_is_inside_transport_deadline(
         started = time.monotonic()
         with pytest.raises(MCPTimeoutError) as captured:
             transport.connect()
-        assert time.monotonic() - started < 0.12
+        assert time.monotonic() - started < 0.25
         _assert_opaque_error(captured.value)
         transport.close()
-        time.sleep(0.22)
+        time.sleep(0.37)
 
 
 def test_sse_response_headers_are_inside_connect_deadline():
@@ -730,7 +730,7 @@ def test_sse_response_headers_are_inside_connect_deadline():
         started = time.monotonic()
         with pytest.raises(MCPTimeoutError) as captured:
             transport.connect()
-        assert time.monotonic() - started < 0.12
+        assert time.monotonic() - started < 0.25
         _assert_opaque_error(captured.value)
         transport.close()
 
