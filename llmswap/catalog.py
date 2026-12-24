@@ -526,8 +526,17 @@ def get_catalog_cache_path(environ: Optional[Mapping[str, str]] = None) -> Path:
     override = env.get("LLMSWAP_CATALOG_PATH")
     if override and override.strip():
         return Path(override.strip()).expanduser()
-    config_home = env.get("LLMSWAP_CONFIG_HOME") or os.path.expanduser("~/.llmswap")
-    return Path(config_home).expanduser() / "catalog_cache.json"
+    config_home = env.get("LLMSWAP_CONFIG_HOME")
+    if config_home and config_home.strip():
+        try:
+            return Path(config_home.strip()).expanduser() / "catalog_cache.json"
+        except RuntimeError:
+            return Path(config_home.strip()) / "catalog_cache.json"
+    expanded = os.path.expanduser("~/.llmswap")
+    try:
+        return Path(expanded).expanduser() / "catalog_cache.json"
+    except RuntimeError:
+        return Path(expanded) / "catalog_cache.json"
 
 
 def resolve_env_model(
@@ -570,8 +579,8 @@ def load_cached_catalog(
     environ: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Load the local catalog cache without making any network requests."""
-    path = cache_path or get_catalog_cache_path(environ=environ)
     try:
+        path = cache_path or get_catalog_cache_path(environ=environ)
         if not path.is_file() or path.is_symlink():
             return {}
         if path.stat().st_size > MAX_CATALOG_BYTES:
@@ -580,7 +589,7 @@ def load_cached_catalog(
         if not isinstance(data, dict):
             return {}
         return data
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, RuntimeError, json.JSONDecodeError, ValueError):
         return {}
 
 
@@ -911,7 +920,11 @@ def _discovery_endpoint_for(
     """Return (base_url, path, headers, allow_private_network) for live model discovery."""
     env = os.environ if environ is None else environ
     canonical = _canonical_provider(provider)
-    key = api_key if api_key is not None else resolve_provider_api_key(canonical)
+    key = (
+        api_key
+        if api_key is not None
+        else resolve_provider_api_key(canonical, environ=env)
+    )
 
     if canonical == "ollama":
         base_url = (env.get("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")

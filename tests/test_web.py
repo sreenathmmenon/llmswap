@@ -370,6 +370,13 @@ def test_timed_out_provider_threads_cannot_grow_without_bound():
             )
     finally:
         release.set()
+        from llmswap.web import comparison as _comparison
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if getattr(_comparison._ARENA_WORK_CAPACITY, "_value", 0) >= 16:
+                break
+            time.sleep(0.01)
 
 
 def test_streaming_is_result_level_bounded_and_closes_clients():

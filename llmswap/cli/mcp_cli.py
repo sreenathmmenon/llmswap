@@ -16,7 +16,11 @@ The CLI uses natural language - just type what you want to do:
 import argparse
 import json
 import logging
-import readline as _readline  # noqa: F401 - enables interactive command history
+
+try:
+    import readline as _readline  # noqa: F401 - enables interactive command history
+except ImportError:
+    _readline = None  # type: ignore[assignment]
 import sys
 import time
 from typing import Any, Dict, List, Optional

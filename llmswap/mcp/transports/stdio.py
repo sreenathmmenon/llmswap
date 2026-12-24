@@ -482,7 +482,9 @@ class StdioTransport(BaseTransport):
                             self._process.wait(timeout=2.0)
                         except subprocess.TimeoutExpired:
                             # Force kill if necessary
-                            self._terminate_process_group(signal.SIGKILL)
+                            self._terminate_process_group(
+                                getattr(signal, "SIGKILL", None)
+                            )
                             self._process.wait()
 
                     # Close pipes
@@ -509,19 +511,20 @@ class StdioTransport(BaseTransport):
                 self._prepared_sandbox.cleanup()
                 self._prepared_sandbox = None
 
-    def _terminate_process_group(self, sig: int) -> None:
+    def _terminate_process_group(self, sig: Optional[int]) -> None:
         """Terminate the isolated MCP subprocess group, including children."""
 
         process = self._process
         if process is None or process.poll() is not None:
             return
-        if os.name != "nt":
+        sigkill = getattr(signal, "SIGKILL", None)
+        if os.name != "nt" and sig is not None:
             try:
                 os.killpg(process.pid, sig)
                 return
             except (ProcessLookupError, PermissionError, OSError):
                 pass
-        if sig == signal.SIGKILL:
+        if sig is None or (sigkill is not None and sig == sigkill):
             process.kill()
         else:
             process.terminate()
