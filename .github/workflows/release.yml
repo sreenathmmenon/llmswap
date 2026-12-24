@@ -306,6 +306,7 @@ jobs:
         python-version: ${{ matrix.python-version }}
 
     - name: Install the selected built artifact
+      shell: bash
       env:
         ARTIFACT_KIND: ${{ matrix.artifact }}
       run: |
@@ -325,8 +326,9 @@ jobs:
         PY
 
     - name: Smoke test installed package outside the source tree
+      shell: bash
       run: |
-        cd "${{ runner.temp }}"
+        cd "$RUNNER_TEMP"
         python -m pip check
         python -c "import llmswap; print(llmswap.__version__); print(llmswap.__file__)"
         python -m llmswap --version
