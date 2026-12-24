@@ -200,4 +200,4 @@ and writes no hidden conversation journals or analytics files.
 - Pin versions in controlled environments and review release notes before upgrading.
 - Run `llmswap doctor` and `llmswap models check` after installation; use `llmswap doctor --live` only when real provider calls are acceptable.
 - Keep provider SDKs and MCP servers current, and remove credentials that are no longer required.
-- CI actions are pinned to reviewed commit SHAs and Dependabot tracks Python and action updates. Production releases publish via PyPI Trusted Publishing with SLSA Build Level 3 provenance attestations, CycloneDX SBOMs, and `SHA256SUMS` after full multi-OS (Ubuntu, Windows, macOS) and Python 3.11/3.12/3.13 test, Bandit, and `pip-audit` gates pass.
+- CI actions are pinned to reviewed commit SHAs and Dependabot tracks Python and action updates. Production releases publish via PyPI Trusted Publishing with SLSA Build Level 3 provenance attestations, CycloneDX SBOMs, and `SHA256SUMS` after full multi-OS (Linux and Windows) and Python 3.11/3.12/3.13 test, Bandit, and `pip-audit` gates pass.

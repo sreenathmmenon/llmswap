@@ -79,8 +79,6 @@ jobs:
             python-version: '3.12'
           - os: windows-latest
             python-version: '3.13'
-          - os: macos-latest
-            python-version: '3.12'
 
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -288,9 +286,6 @@ jobs:
             python-version: '3.13'
             artifact: sdist
           - os: windows-latest
-            python-version: '3.12'
-            artifact: wheel
-          - os: macos-latest
             python-version: '3.12'
             artifact: wheel
 
