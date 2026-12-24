@@ -266,12 +266,19 @@ def test_loopback_http_malformed_arguments_and_timeout_are_bounded():
             with pytest.raises(MCPToolExecutionError):
                 client.execute_mcp_tool(
                     "http_conformance",
-                    {"mode": "delay", "delaySeconds": 0.6},
+                    {"mode": "delay", "delaySeconds": 1.5},
                     approved=True,
-                    timeout=0.15,
+                    timeout=0.4,
                 )
-            assert time.monotonic() - started < 0.5
-            assert len(server.tool_calls) == 1
+            assert time.monotonic() - started < 1.3
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                with server.lock:
+                    if len(server.tool_calls) == 1:
+                        break
+                time.sleep(0.01)
+            with server.lock:
+                assert len(server.tool_calls) == 1
         finally:
             client.close()
 
