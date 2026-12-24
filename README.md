@@ -150,6 +150,30 @@ python3 examples/zero_trust_mcp_demo.py
 python3 examples/zero_proxy_dlp_routing_demo.py
 ```
 
+## Real-World Use Cases & Runnable Examples
+
+Every example below is shipped in [`examples/`](https://github.com/sreenathmmenon/llmswap/tree/main/examples) and verified against LLMSwap v6:
+
+### Who Uses LLMSwap (And Why)
+
+* **Everyday Users & Indie Builders (Multi-Model Decision Council):** Stop copy-pasting prompts across 4 browser tabs. Use `llmswap best` or the loopback-only local Arena (`llmswap web`) to compare OpenAI, Anthropic, Gemini, Sarvam, or Ollama side-by-side and get one cross-checked answer highlighting agreement, disagreements, and cautions.
+* **Students, Researchers & Hackathon Teams (Zero-Rewrite Prototyping):** Build on free local Ollama or `@fast` models at 2 AM, switch providers in one line when API credits run out, and extract structured study briefs, paper summaries, or hackathon demos as typed Pydantic models with zero vendor lock-in.
+* **Backend & AI Engineers (Production Apps + Cost Migration):** Ship unified sync/async SDK calls, streaming, automatic provider fallback, portable `reasoning_effort`, and OpenTelemetry GenAI spans, then use `llmswap shadow` on real samples to prove a 5x cheaper or local model matches flagship quality before swapping production traffic.
+* **Companies & Security Teams (Zero-Proxy Compliant AI Agents):** Pass security review without deploying or maintaining an external gateway proxy cluster. Enforce outbound secret/PII DLP (`LLMSWAP_MIN_DATA_POLICY`), route regulated data to local Ollama (`profile="private"`), wrap MCP agents in 3 lines (`guard_mcp_session()`), run local MCP servers inside OS sandboxes (Seatbelt/Bubblewrap), and record secret-free `0600` JSONL audit trails.
+
+### Examples: Simple to Complex
+
+| Level | Persona / Story | Example | What It Demonstrates |
+| - | - | - | - |
+| Simple | Developer / User | [v6_simple_swap_and_reasoning.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_simple_swap_and_reasoning.py) | 10-line multi-provider swap (`@fast`), portable `reasoning_effort`, normalized token usage |
+| Simple | Student / Hackathon | [v6_student_research_assistant.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_student_research_assistant.py) | Zero-rewrite lecture/paper analyzer returning typed Pydantic `StudyBrief` + quiz |
+| Simple-Int | Developer / Startup | [v6_pydantic_dlp_extraction.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_pydantic_dlp_extraction.py) | Native Pydantic `BaseModel` support triage with automatic outbound PII redaction |
+| Intermediate | User / Architect | [v6_multi_model_best_answer.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_multi_model_best_answer.py) | Parallel multi-provider consensus + anonymized judge (`synthesize_best_answer`) |
+| Intermediate | Backend Engineer | [v6_async_streaming_and_otel.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_async_streaming_and_otel.py) | `AsyncLLMClient` streaming, pooled `AsyncLLMSwap`, OpenTelemetry `genai_span`, `0600` `AuditLogger` |
+| Complex | AI Platform Team | [v6_shadow_eval_migration.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_shadow_eval_migration.py) | Automated baseline vs candidate shadow replay gating model swaps on schema and parity |
+| Complex | Enterprise Security | [v6_agentic_sandboxed_mcp_pipeline.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/v6_agentic_sandboxed_mcp_pipeline.py) | Live OS-sandboxed MCP stdio + `guard_mcp_session()` + DLP + nonce-tagged XML framing + audit log (`--offline` supported) |
+| Offline Proof | Security Review | [zero_trust_mcp_demo.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/zero_trust_mcp_demo.py), [zero_proxy_dlp_routing_demo.py](https://github.com/sreenathmmenon/llmswap/blob/main/examples/zero_proxy_dlp_routing_demo.py) | Self-contained zero-API-key security proofs for prompt-injection defense, DLP, and local routing |
+
 ## Supported Providers (15+ Built In)
 
 ### Native Providers (10)

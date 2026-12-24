@@ -4,10 +4,42 @@ Runnable examples for learning the SDK and validating LLMSwap as a real
 customer. Run commands from the repository root with the same Python environment
 where LLMSwap is installed.
 
-## v6 secure routed request (unreleased)
+## v6 Examples (Simple to Complex)
+
+Start simple and scale all the way to enterprise zero-trust agent pipelines:
 
 ```bash
-python examples/v6_secure_routing.py
+# Simple: 10-line multi-provider swap + @fast aliases + portable reasoning_effort
+python3 examples/v6_simple_swap_and_reasoning.py
+
+# Simple (Student / Hackathon): Lecture notes -> typed Pydantic StudyBrief + quiz
+python3 examples/v6_student_research_assistant.py
+
+# Simple-Intermediate: Pydantic structured triage + outbound PII redaction
+python3 examples/v6_pydantic_dlp_extraction.py
+
+# Intermediate: Multi-model Best Answer consensus + judge
+python3 examples/v6_multi_model_best_answer.py
+
+# Intermediate: Async streaming + pooled AsyncLLMSwap + OpenTelemetry + 0600 AuditLogger
+python3 examples/v6_async_streaming_and_otel.py
+
+# Complex: Eval-verified flagship -> fast/local migration gate (shadow replay)
+python3 examples/v6_shadow_eval_migration.py
+
+# Complex: OS-sandboxed MCP stdio + guard_mcp_session() + DLP + XML framing + audit log
+python3 examples/v6_agentic_sandboxed_mcp_pipeline.py --offline
+python3 examples/v6_agentic_sandboxed_mcp_pipeline.py
+
+# Offline zero-API-key security proofs
+python3 examples/zero_trust_mcp_demo.py
+python3 examples/zero_proxy_dlp_routing_demo.py
+```
+
+### CLI Secure Routed Request
+
+```bash
+python3 examples/v6_secure_routing.py
 
 llmswap run \
   "Triage an EU checkout outage after a payment rollout" \
