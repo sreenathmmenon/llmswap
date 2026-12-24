@@ -239,7 +239,7 @@ jobs:
         cat release-metadata/SHA256SUMS
 
     - name: Attest SLSA Build Level 3 provenance
-      uses: actions/attest-build-provenance@1c608d11d69870c2092266b3f9a6f3abbf17002c # v2
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v2
       with:
         subject-path: |
           dist/*.whl
