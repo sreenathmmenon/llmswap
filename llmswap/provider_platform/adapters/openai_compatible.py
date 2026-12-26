@@ -808,6 +808,19 @@ class _SSEDecoder:
         if not isinstance(choices, list):
             events.append(self.error_event("Provider stream choices were invalid."))
             return tuple(events)
+        # A provider can report a failure over SSE after sending HTTP 200.
+        # Reject the entire frame before forwarding any of its deltas.
+        if value.get("error") is not None or any(
+            isinstance(choice, Mapping) and choice.get("finish_reason") == "error"
+            for choice in choices
+        ):
+            events.append(
+                self.error_event(
+                    "Provider stream reported an error.",
+                    category=ErrorCategory.PROVIDER,
+                )
+            )
+            return tuple(events)
         for raw_choice in choices:
             if not isinstance(raw_choice, Mapping):
                 events.append(self.error_event("Provider stream choice was invalid."))
@@ -889,12 +902,14 @@ class _SSEDecoder:
             ),
         )
 
-    def error_event(self, message: str) -> NormalizedStreamEvent:
+    def error_event(
+        self, message: str, *, category: ErrorCategory = ErrorCategory.INVALID_RESPONSE
+    ) -> NormalizedStreamEvent:
         self.done = True
         return self._event(
             StreamEventType.ERROR,
             error=NormalizedError(
-                category=ErrorCategory.INVALID_RESPONSE,
+                category=category,
                 safe_message=message,
                 retryable=False,
             ),
