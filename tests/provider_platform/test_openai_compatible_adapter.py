@@ -614,6 +614,55 @@ def test_stream_error_is_terminal_and_never_followed_by_success_payload() -> Non
     ]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"error": {"message": "private detail"}},
+        {"choices": [{"delta": {}, "finish_reason": "error"}]},
+        {
+            "error": {"code": 429, "message": "private detail"},
+            "choices": [{"delta": {"content": ""}, "finish_reason": "error"}],
+        },
+    ],
+)
+def test_provider_error_terminates_both_streams_after_partial_output(failure) -> None:
+    frames = [
+        {"choices": [{"delta": {"content": "partial"}}]},
+        failure,
+        {"choices": [{"delta": {"content": "unexpected"}, "finish_reason": "stop"}]},
+    ]
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(body + "data: [DONE]\n\n").encode(),
+        )
+
+    config = HTTPTransportConfig("https://api.example", resolve_host=False)
+    with SyncHTTPTransport(config, transport=httpx.MockTransport(respond)) as transport:
+        adapter = SyncOpenAICompatibleAdapter(transport, _config())
+        events = list(adapter.stream(_request(stream=True)))
+
+    async def collect():
+        async with AsyncHTTPTransport(
+            config, transport=httpx.MockTransport(respond)
+        ) as transport:
+            adapter = AsyncOpenAICompatibleAdapter(transport, _config())
+            return [event async for event in adapter.stream(_request(stream=True))]
+
+    assert events == _run_async(collect())
+    assert [event.event_type for event in events] == [
+        StreamEventType.START,
+        StreamEventType.CONTENT_DELTA,
+        StreamEventType.ERROR,
+    ]
+    assert events[1].content_delta == "partial"
+    assert events[-1].error.category is ErrorCategory.PROVIDER
+    assert "private detail" not in str(events[-1].to_dict())
+
+
 def test_unsupported_and_core_provider_overrides_fail_before_network() -> None:
     request = NormalizedRequest(
         model_id="model",
