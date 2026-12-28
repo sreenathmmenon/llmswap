@@ -804,13 +804,22 @@ class _SSEDecoder:
         usage = _usage(value.get("usage"))
         if usage is not None:
             events.append(self._event(StreamEventType.USAGE, usage=usage))
+        # A provider can report a failure over SSE after sending HTTP 200,
+        # including frames where "choices" is null or omitted. Reject the
+        # entire frame before forwarding any deltas.
+        if value.get("error") is not None:
+            events.append(
+                self.error_event(
+                    "Provider stream reported an error.",
+                    category=ErrorCategory.PROVIDER,
+                )
+            )
+            return tuple(events)
         choices = value.get("choices", [])
         if not isinstance(choices, list):
             events.append(self.error_event("Provider stream choices were invalid."))
             return tuple(events)
-        # A provider can report a failure over SSE after sending HTTP 200.
-        # Reject the entire frame before forwarding any of its deltas.
-        if value.get("error") is not None or any(
+        if any(
             isinstance(choice, Mapping) and choice.get("finish_reason") == "error"
             for choice in choices
         ):

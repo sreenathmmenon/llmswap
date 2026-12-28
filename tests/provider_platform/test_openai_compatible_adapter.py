@@ -618,6 +618,7 @@ def test_stream_error_is_terminal_and_never_followed_by_success_payload() -> Non
     "failure",
     [
         {"error": {"message": "private detail"}},
+        {"error": {"code": 500, "message": "private detail"}, "choices": None},
         {"choices": [{"delta": {}, "finish_reason": "error"}]},
         {
             "error": {"code": 429, "message": "private detail"},

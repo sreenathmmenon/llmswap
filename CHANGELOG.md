@@ -2,6 +2,12 @@
 
 All notable changes to LLMSwap are documented in this file.
 
+## [6.0.4] - 2026-12-28
+
+### Streaming Reliability and CI Maintenance
+* Surfaced mid-stream provider errors in OpenAI-compatible SSE streams (`error` frames and `finish_reason: "error"` after HTTP 200) as terminal `ErrorCategory.PROVIDER` events with a fixed safe message, stopping stream consumption without emitting `COMPLETE` or leaking raw error details (PR #32 by `@DX39062`, plus follow-up handling for `"choices": null` error frames).
+* Updated pinned GitHub Actions SHAs across CI and release workflows (PR #31) and tightened `.github/dependabot.yml` to avoid unnecessary `pyproject.toml` lower-bound bump PRs.
+
 ## [6.0.3] - 2026-12-24
 
 ### Examples, Persona Use Cases, and PyPI Discoverability
