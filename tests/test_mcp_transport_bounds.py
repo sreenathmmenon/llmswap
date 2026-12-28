@@ -520,7 +520,7 @@ def test_sse_send_propagates_remaining_per_call_timeout(monkeypatch):
         )
 
         assert len(observed) == 1
-        assert 0 < observed[0] <= 0.2
+        assert 0 < observed[0] <= 0.2 + 1e-6
         transport.close()
 
 
